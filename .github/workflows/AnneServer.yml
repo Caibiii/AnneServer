@@ -2,35 +2,38 @@ name: AnneServer Update Achieve Release
 
 on:
   push:
-    branches:
-      - 'main'
+    branches: [main]
+
+permissions:
+  contents: write
 
 jobs:
-
   release:
     if: github.repository == 'Caibiii/AnneServer'
-    name: Upload  AnneServer Achieve if a new commit was been push.
-    runs-on: [ubuntu-latest]
-    
+    name: Package and release on push
+    runs-on: ubuntu-latest
+
     steps:
       - name: Checkout code
-        run: |
-          git clone https://github.com/Caibiii/AnneServer.git
-      
+        uses: actions/checkout@v4
+
       - name: Get current date
         id: date
-        run: echo "::set-output name=date::$(date +'%Y-%m-%d')"
+        run: echo "date=$(date -u +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
 
-      - name: Gzip
+      - name: Package
         run: |
-          mkdir AnneServer-stable-${{ steps.date.outputs.date }}
-          cp -R AnneServer/* AnneServer-stable-${{ steps.date.outputs.date }}
-          tar -czvf  AnneServer-stable-${{ steps.date.outputs.date }}.tar.gz  AnneServer-stable-${{ steps.date.outputs.date }}
- 
-      - name: Update release
-        uses: softprops/action-gh-release@v1
+          set -euo pipefail
+          NAME="AnneServer-stable-${{ steps.date.outputs.date }}"
+          mkdir -p "dist/$NAME"
+          tar -cf - --exclude=.git --exclude=dist . | tar -xf - -C "dist/$NAME"
+          tar -czf "dist/$NAME.tar.gz" -C dist "$NAME"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/AnneServer-stable-${{ steps.date.outputs.date }}.tar.gz
+          tag_name: AnneServer-stable-release-${{ steps.date.outputs.date }}-${{ github.run_number }}
+          name: AnneServer stable ${{ steps.date.outputs.date }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          files: AnneServer-stable-${{ steps.date.outputs.date }}.tar.gz
-          tag_name: AnneServer-stable-release-${{ steps.date.outputs.date }}
