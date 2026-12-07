@@ -1,0 +1,39 @@
+name: AnneServer Update Achieve Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.repository == 'Caibiii/AnneServer'
+    name: Package and release on push
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Get current date
+        id: date
+        run: echo "date=$(date -u +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          NAME="AnneServer-stable-${{ steps.date.outputs.date }}"
+          mkdir -p "dist/$NAME"
+          tar -cf - --exclude=.git --exclude=dist . | tar -xf - -C "dist/$NAME"
+          tar -czf "dist/$NAME.tar.gz" -C dist "$NAME"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/AnneServer-stable-${{ steps.date.outputs.date }}.tar.gz
+          tag_name: AnneServer-stable-release-${{ steps.date.outputs.date }}-${{ github.run_number }}
+          name: AnneServer stable ${{ steps.date.outputs.date }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
