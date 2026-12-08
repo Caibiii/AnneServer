@@ -1,144 +1,158 @@
 #pragma semicolon 1
 #pragma tabsize 0
 #pragma newdecls required
+
 #include <sourcemod>
 #include <sdktools>
 #include <sdkhooks>
 #include <left4dhooks>
-#undef REQUIRE_PLUGIN
+
 #define CVAR_FLAG FCVAR_NOTIFY
 #define TEAM_SURVIVOR 2
 #define TEAM_INFECTED 3
-#define NAV_SEARCH_RANGE 250.0
-#define MIN_SPAWN_POS_DISTANCE 100.0
-#define MAX_CLIENTS MAXPLAYERS + 1
-#define TOTAL_ENTITY_LIMIT 28
+#define MAX_CLIENTS (MAXPLAYERS + 1)
 #define GAMEDATA "spawn_infected_nolimit"
+#define ENTITY_LIMIT 28
+#define NAV_RANGE 250.0
+#define MIN_POS_DIST 100.0
 
-#define MODEL_SMOKER "models/infected/smoker.mdl"
-#define MODEL_BOOMER "models/infected/boomer.mdl"
-#define MODEL_HUNTER "models/infected/hunter.mdl"
-#define MODEL_SPITTER "models/infected/spitter.mdl"
-#define MODEL_JOCKEY "models/infected/jockey.mdl"
-#define MODEL_CHARGER "models/infected/charger.mdl"
+#define Z_SMOKER 1
+#define Z_BOOMER 2
+#define Z_HUNTER 3
+#define Z_SPITTER 4
+#define Z_JOCKEY 5
+#define Z_CHARGER 6
+#define Z_COUNT 7
 
-const float SURVIVOR_DIST_THRESHOLD = 400.0;
-const float STUCK_MOVE_THRESHOLD = 100.0;
-const int STUCK_COUNT_STEP = 5;
-const float SPAWN_DIST_DEFAULT = 700.0;
-const float SPAWN_Z_OFFSET = 45.0;
-
-const float SPAWN_DIST_STEP = 100.0;
-const float RESPAWN_DELAY_MULT = 1.5;
-const float KICK_BOT_DELAY = 0.2;
-// 刷点 Flow 小于队尾生还者 Flow 时，视为整个队伍的地图流程后方。
-const float FLOW_BEHIND_TOLERANCE = 0.0;
-
-const int DOOR_CHECK_TICKS = 2;
-const float DOOR_DAMAGE_DIST = 120.0;
-const float DOOR_DAMAGE = 1200.0;
+// 刷点与巡检参数
+const float SURV_DIST = 400.0;      // 非领头生还者附近收集导航区的距离
+const float STUCK_MOVE = 100.0;     // 位移小于该值视为可能卡死
+const int STUCK_STEP = 5;           // 每次疑似卡死增加的计数
+const float DIST_DEFAULT = 700.0;   // 每轮找点的初始距离
+const float DIST_STEP = 100.0;      // 找不到足够刷点时扩大的步长
+const float Z_OFFSET = 45.0;        // 可见性检测的射线高度
+const float RESPAWN_MULT = 1.5;     // 复活间隔基础倍率
+const float KICK_DELAY = 0.2;       // 死亡后延迟踢 Bot
+const int DOOR_TICKS = 2;           // 每两次巡检破坏一次门
+const float DOOR_DIST = 120.0;      // 破坏门的搜索半径
+const float DOOR_DMG = 1200.0;      // 破坏门的伤害
 #define DOOR_DMG_TYPE (1 << 1)
 
-#define BOT_SOLID_FLAGS 16
-#define BOT_MOVETYPE_WALK 2
-
-#define NAME_CreateSmoker "NextBotCreatePlayerBot<Smoker>"
-#define NAME_CreateBoomer "NextBotCreatePlayerBot<Boomer>"
-#define NAME_CreateHunter "NextBotCreatePlayerBot<Hunter>"
-#define NAME_CreateSpitter "NextBotCreatePlayerBot<Spitter>"
-#define NAME_CreateJockey "NextBotCreatePlayerBot<Jockey>"
-#define NAME_CreateCharger "NextBotCreatePlayerBot<Charger>"
-#define NAME_InfectedAttackSurvivorTeam "Infected::AttackSurvivorTeam"
+static const char zNames[][] = {"", "smoker", "boomer", "hunter", "spitter", "jockey", "charger"};
+static const char zBotNames[][] = {"", "Smoker", "Boomer", "Hunter", "Spitter", "Jockey", "Charger"};
+static const char zModels[][] = {"", "models/infected/smoker.mdl", "models/infected/boomer.mdl",
+    "models/infected/hunter.mdl", "models/infected/spitter.mdl", "models/infected/jockey.mdl",
+    "models/infected/charger.mdl"};
 
 public Plugin myinfo = {
     name = "Direct InfectedSpawn",
     author = "Caibiii",
     description = "特感刷新控制，传送落后特感",
-    version = "2026.10.10",
+    version = "2026.12.08",
     url = "https://github.com/Caibiii/AnneServer"
 };
 
-Handle hConf = null;
-static Handle hCreateSmoker = null, hCreateBoomer = null, hCreateHunter = null;
-static Handle hCreateSpitter = null, hCreateJockey = null, hCreateCharger = null;
-static Handle hInfectedAttackSurvivorTeam = null;
+// ===== 状态 =====
+static Handle hConf, hAttack, hCreateBot[Z_COUNT];
+ConVar cLimit, cInterval, cMinDist, cAlone, cHunter, cBack, cBlood, cHud, cProc, cScan, cStuck, cDistMax;
 
-ConVar h_Cvar_SiLimit, h_Cvar_SiInterval, h_Cvar_SpawnMinDist, h_Cvar_Alone, h_Cvar_Hunter, h_Cvar_BackSpawnChance, ReturnBlood, Hud_Text;
-ConVar h_Cvar_MaxProcessPerFrame, h_Cvar_NavAreaScanPerFrame, h_Cvar_StuckMaxCount, h_Cvar_SpawnDistMax;
-ArrayList h_ArrayList_NearAreas, h_ArrayList_AvailableInfectedClasses, h_ArrayList_AllNavAreas;
-ArrayList h_ArrayList_ValidSpawnPositions;
-float g_f_NextRespawnTime = -1.0;
+static ArrayList hNear, hPool, hAreas, hValid;
 
-static bool g_b_FrameTaskLock = false;
-static int g_i_ValidAreaScanIdx = 0;
-static bool g_b_IsFindingSpawnArea = false;
-static int g_i_StuckTickCount = 0;
-int g_i_SiLimit = 0, g_i_InfectedStuckCount[MAX_CLIENTS] = {0}, g_i_TeleportQueueIndex = 0, g_i_MaxSpawnCount = 0;
-int g_i_NearAreaScanIdx = 0;
-int g_i_FirstSpawnRetry = 0;
-int g_i_MaxProcessPerFrame = 15, g_i_NavAreaScanPerFrame = 400, g_i_StuckMaxCount = 50;
-float g_f_SpawnDistMax = 1200.0;
-float g_f_SpawnDistance = 0.0, g_f_SpawnInterval = 0.0, g_f_SpawnMinDistance = 0.0;
-float g_f_InfectedLastPos[MAX_CLIENTS][3];
-bool g_b_IsLateSpawn = false;
+static bool g_bTask, g_bFinding, g_bLate;
+static int g_iValidIdx, g_iAreaIdx, g_iRetry, g_iLimit, g_iMaxSpawn, g_iRequeue, g_iStuck[MAX_CLIENTS], g_iTick;
+static int g_iProc = 30, g_iScan = 1000, g_iStuckMax = 50;
+static float g_fDistMax = 1000.0, g_fDist, g_fInterval, g_fMinDist, g_fNextSpawn = -1.0;
+static float g_fLastPos[MAX_CLIENTS][3], g_fOrigin[MAX_CLIENTS][3];
+static bool g_bAlive[MAX_CLIENTS];
 
-char g_sz_InfectedNames[][] = {"", "smoker", "boomer", "hunter", "spitter", "jockey", "charger"};
-
+// ===== 生命周期 =====
 public void OnPluginStart() {
-    h_ArrayList_NearAreas = new ArrayList();
-    h_ArrayList_AvailableInfectedClasses = new ArrayList();
-    h_ArrayList_AllNavAreas = new ArrayList();
-    h_ArrayList_ValidSpawnPositions = new ArrayList(3);
-    GetGamedata();
-    RegisterConVars();
-    HookGameEvents();
-    LoadConVarValues();
+    hNear = new ArrayList(); hPool = new ArrayList(); hAreas = new ArrayList();
+    hValid = new ArrayList(3);
+    GetGamedata(); RegisterConVars(); HookGameEvents(); LoadCvars();
 }
 
-public void OnPluginEnd()
-{
-    delete h_ArrayList_NearAreas;
-    delete h_ArrayList_AvailableInfectedClasses;
-    delete h_ArrayList_AllNavAreas;
-    delete h_ArrayList_ValidSpawnPositions;
-	delete hConf;
+public void OnPluginEnd() {
+    delete hNear; delete hPool; delete hAreas; delete hValid;
+    for (int z = Z_SMOKER; z <= Z_CHARGER; z++) delete hCreateBot[z];
+    delete hAttack; delete hConf;
 }
 
-public void OnMapStart()
-{
-	if (SpawnCountdown_IsRunning())
-	{
-		SpawnCountdown_Stop();
-	} 
-    ResetPluginStatus(true);
-	h_ArrayList_AllNavAreas.Clear();
-	L4D_GetAllNavAreas(h_ArrayList_AllNavAreas);
-    PrecacheInfectedModels();
-	CreateTimer(3.0, Timer_ProcessSafeAreaNavAreas, _, TIMER_FLAG_NO_MAPCHANGE);
-	CreateTimer(0.5, Timer_CheckInfectedStuck, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+public void OnMapStart() {
+    ResetAll(true);
+    hAreas.Clear();
+    L4D_GetAllNavAreas(hAreas);
+    PrecacheModels();
+    CreateTimer(3.0, Timer_FilterAreas, _, TIMER_FLAG_NO_MAPCHANGE);
+    CreateTimer(0.5, Timer_Tick, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
 }
 
-void RegisterConVars()
-{
-	Hud_Text = CreateConVar("Hud_Text", "0", "是否开启HUD", CVAR_FLAG, true, 0.0, true, 1.0);
-	ReturnBlood = CreateConVar("ReturnBlood", "0", "是否开启杀特回血2HP", CVAR_FLAG, true, 0.0, true, 1.0);
-	h_Cvar_Alone = CreateConVar("AloneMode", "0", "是否开启单人装逼模式", CVAR_FLAG, true, 0.0, true, 1.0);
-	h_Cvar_Hunter = CreateConVar("HunterMode", "0", "是否开启Hunter模式", CVAR_FLAG, true, 0.0, true, 1.0);
-	h_Cvar_BackSpawnChance = CreateConVar("spawn_back_chance", "0.25", "正常模式地图流程后方刷特概率，每局随机0.3-0.8；单人/Hunter模式固定0.25", CVAR_FLAG, true, 0.0, true, 1.0);
-    h_Cvar_SiLimit = CreateConVar("l4d_infected_limit", "6", "一次刷出多少特感", CVAR_FLAG, true, 0.0);
-    h_Cvar_SiInterval = CreateConVar("versus_special_respawn_interval", "16.0", "对抗模式下刷特基础时间；以4特×1.5为基准，每增减1特倍率增减0.1", CVAR_FLAG, true, 0.0);
-    h_Cvar_SpawnMinDist = CreateConVar("spawn_min_dist", "250.0", "刷特最近距离设定", CVAR_FLAG, true, 0.0);
-    h_Cvar_SiInterval.AddChangeHook(OnSpawnIntervalChanged);
-    h_Cvar_SiLimit.AddChangeHook(OnSiLimitChanged);
-    h_Cvar_SpawnMinDist.AddChangeHook(OnSpawnMinDistChanged);
-    h_Cvar_MaxProcessPerFrame = CreateConVar("max_process_per_frame", "30", "每帧处理候选刷点数量上限(性能)", CVAR_FLAG, true, 1.0, true, 100.0);
-    h_Cvar_NavAreaScanPerFrame = CreateConVar("nav_area_scan_per_frame", "1000", "每帧扫描附近导航区域数量上限(性能)", CVAR_FLAG, true, 1.0, true, 2000.0);
-    h_Cvar_StuckMaxCount = CreateConVar("stuck_max_count", "50", "特感卡住计数上限，超过后传送重刷", CVAR_FLAG, true, 1.0, true, 500.0);
-    h_Cvar_SpawnDistMax = CreateConVar("spawn_dist_max", "1000.0", "刷特距离上限，超过后重置为默认距离", CVAR_FLAG, true, 100.0, true, 5000.0);
-    h_Cvar_MaxProcessPerFrame.AddChangeHook(OnPerfCvarsChanged);
-    h_Cvar_NavAreaScanPerFrame.AddChangeHook(OnPerfCvarsChanged);
-    h_Cvar_StuckMaxCount.AddChangeHook(OnPerfCvarsChanged);
-    h_Cvar_SpawnDistMax.AddChangeHook(OnPerfCvarsChanged);
+public void OnRoundStart(Event e, const char[] n, bool b) {
+    ResetAll();
+    cBack.FloatValue = GetRandomFloat(0.25, 0.5);
+    LogMessage("[Alone] 回合开始: %d特, 实际复活间隔%.2f秒 (基础%.2f秒)", g_iLimit, RespawnDelay(), g_fInterval);
+    CreateTimer(1.0, Timer_ResetRoom, _, TIMER_FLAG_NO_MAPCHANGE);
+}
+
+public Action Timer_ResetRoom(Handle t) { ResetAll(true); return Plugin_Stop; }
+public void OnRoundEnd(Event e, const char[] n, bool b) { ResetAll(); }
+
+public void OnPlayerDeath(Event e, const char[] n, bool b) {
+    int v = GetClientOfUserId(GetEventInt(e, "userid"));
+    int k = GetClientOfUserId(GetEventInt(e, "attacker"));
+    if (!IsInfBot(v)) return;
+    g_iStuck[v] = -1000;
+    if (GetEntProp(v, Prop_Send, "m_zombieClass") != Z_SPITTER) {
+        CreateTimer(KICK_DELAY, Timer_KickBot, GetClientUserId(v));
+    }
+    if (!IsSurvivor(k) || !cBlood.BoolValue) return;
+    int max = GetEntProp(k, Prop_Data, "m_iMaxHealth");
+    int hp = GetEntProp(k, Prop_Send, "m_iHealth") + 2;
+    if (hp > max) hp = max;
+    if (!L4D_IsPlayerIncapacitated(k)) SetEntProp(k, Prop_Send, "m_iHealth", hp);
+}
+
+public Action Timer_KickBot(Handle t, int uid) {
+    int c = GetClientOfUserId(uid);
+    if (c > 0 && IsClientInGame(c) && !IsClientInKickQueue(c) && IsFakeClient(c)) {
+        g_iStuck[c] = -1000;
+        KickClient(c);
+    }
+    return Plugin_Continue;
+}
+
+// Alone 模式下，生还者打舌头特感只造成 1/5 伤害
+public void Event_PlayerHurt(Event e, const char[] n, bool b) {
+    if (!cAlone.BoolValue) return;
+    int victim = GetClientOfUserId(GetEventInt(e, "userid"));
+    int attacker = GetClientOfUserId(GetEventInt(e, "attacker"));
+    if (!IsSurvivor(attacker) || !IsInfBot(victim)) return;
+    if (GetEntProp(victim, Prop_Send, "m_zombieClass") != Z_SMOKER) return;
+    if (GetEntPropEnt(victim, Prop_Send, "m_tongueVictim") <= 0) return;
+    int health = GetEventInt(e, "health") - GetEventInt(e, "dmg_health") * 5;
+    SetEntityHealth(victim, health < 1 ? 0 : health);
+}
+
+// ===== 配置 =====
+void RegisterConVars() {
+    cHud = CreateConVar("Hud_Text", "0", "是否开启HUD", CVAR_FLAG, true, 0.0, true, 1.0);
+    cBlood = CreateConVar("ReturnBlood", "0", "是否开启杀特回血2HP", CVAR_FLAG, true, 0.0, true, 1.0);
+    cAlone = CreateConVar("AloneMode", "0", "是否开启单人装逼模式", CVAR_FLAG, true, 0.0, true, 1.0);
+    cHunter = CreateConVar("HunterMode", "0", "是否开启Hunter模式", CVAR_FLAG, true, 0.0, true, 1.0);
+    cBack = CreateConVar("spawn_back_chance", "0.25", "正常模式地图流程后方刷特概率，每局随机0.3-0.8；单人/Hunter模式固定0.25", CVAR_FLAG, true, 0.0, true, 1.0);
+    cLimit = CreateConVar("l4d_infected_limit", "6", "一次刷出多少特感", CVAR_FLAG, true, 0.0);
+    cInterval = CreateConVar("versus_special_respawn_interval", "16.0", "对抗模式下刷特基础时间；以4特×1.5为基准，每增减1特倍率增减0.1", CVAR_FLAG, true, 0.0);
+    cMinDist = CreateConVar("spawn_min_dist", "250.0", "刷特最近距离设定", CVAR_FLAG, true, 0.0);
+    cProc = CreateConVar("max_process_per_frame", "30", "每帧处理候选刷点数量上限(性能)", CVAR_FLAG, true, 1.0, true, 100.0);
+    cScan = CreateConVar("nav_area_scan_per_frame", "1000", "每帧扫描附近导航区域数量上限(性能)", CVAR_FLAG, true, 1.0, true, 2000.0);
+    cStuck = CreateConVar("stuck_max_count", "50", "特感卡住计数上限，超过后传送重刷", CVAR_FLAG, true, 1.0, true, 500.0);
+    cDistMax = CreateConVar("spawn_dist_max", "1000.0", "刷特距离上限，超过后重置为默认距离", CVAR_FLAG, true, 100.0, true, 5000.0);
+
+    cInterval.AddChangeHook(OnIntervalChanged);
+    cLimit.AddChangeHook(OnLimitChanged);
+    cMinDist.AddChangeHook(OnMinDistChanged);
+    cProc.AddChangeHook(OnPerfChanged); cScan.AddChangeHook(OnPerfChanged);
+    cStuck.AddChangeHook(OnPerfChanged); cDistMax.AddChangeHook(OnPerfChanged);
 }
 
 void HookGameEvents() {
@@ -147,984 +161,571 @@ void HookGameEvents() {
     HookEvent("finale_win", OnRoundEnd, EventHookMode_PostNoCopy);
     HookEvent("map_transition", OnRoundEnd, EventHookMode_PostNoCopy);
     HookEvent("mission_lost", OnRoundEnd, EventHookMode_PostNoCopy);
-	HookEvent("player_hurt", Event_PlayerHurt, EventHookMode_PostNoCopy);
+    HookEvent("player_hurt", Event_PlayerHurt, EventHookMode_PostNoCopy);
 }
 
-public Action L4D_OnFirstSurvivorLeftSafeArea(int client)
-{
-	g_f_NextRespawnTime = -1.0;
-	if (SpawnCountdown_IsRunning())
-	{
-		SpawnCountdown_Stop();
-	}
-	// 离开安全区立即首刷，不经过 0.5 秒计时器粒度
-	g_i_FirstSpawnRetry = 0;
-	CreateTimer(0.0, Timer_InstantFirstSpawn, _, TIMER_FLAG_NO_MAPCHANGE);
-	return Plugin_Continue;
+void OnIntervalChanged(ConVar c, const char[] o, const char[] n) {
+    float old = g_fInterval;
+    LoadCvars();
+    if (old != g_fInterval) LogMessage("[Alone] 特感复活时间变更: 基础%.2f秒 -> %.2f秒; 当前%d特, 实际复活间隔%.2f秒", old, g_fInterval, g_iLimit, RespawnDelay());
 }
 
-// 离开安全区后尽快触发首刷；若游戏尚未标记离开状态则短暂重试，
-// 多次失败后回退到原来的 0.5 秒计时器逻辑，保证不会漏刷。
-public Action Timer_InstantFirstSpawn(Handle h_Timer)
-{
-	if (!L4D_HasAnySurvivorLeftSafeArea())
-	{
-		if (++g_i_FirstSpawnRetry <= 10)
-		{
-			CreateTimer(0.1, Timer_InstantFirstSpawn, _, TIMER_FLAG_NO_MAPCHANGE);
-		}
-		else
-		{
-			g_f_NextRespawnTime = GetGameTime();
-		}
-		return Plugin_Stop;
-	}
-	g_i_FirstSpawnRetry = 0;
-	TriggerNewInfectedSpawn();
-	return Plugin_Stop;
+void OnLimitChanged(ConVar c, const char[] o, const char[] n) {
+    int old = g_iLimit;
+    g_iLimit = cLimit.IntValue;
+    if (old != g_iLimit) LogMessage("[Alone] 特感数量变更: %d特 -> %d特; 当前实际复活间隔%.2f秒", old, g_iLimit, RespawnDelay());
 }
 
-public Action Timer_ProcessSafeAreaNavAreas(Handle h_Timer) {
-    for (int i = h_ArrayList_AllNavAreas.Length - 1; i >= 0; i--)
-	{
-        Address h_NavArea = h_ArrayList_AllNavAreas.Get(i);
-        if ((L4D_GetNavArea_AttributeFlags(h_NavArea) & NAV_BASE_AVOID)/* || (L4D_GetNavArea_SpawnAttributes(h_NavArea) & NAV_SPAWN_CHECKPOINT)*/)
-		{
-            h_ArrayList_AllNavAreas.Erase(i);
-        }
+void OnMinDistChanged(ConVar c, const char[] o, const char[] n) { g_fMinDist = cMinDist.FloatValue; }
+void OnPerfChanged(ConVar c, const char[] o, const char[] n) { LoadCvars(); }
+
+void LoadCvars() {
+    g_fInterval = cInterval.FloatValue; g_iLimit = cLimit.IntValue; g_fMinDist = cMinDist.FloatValue;
+    g_iProc = cProc.IntValue; g_iScan = cScan.IntValue;
+    g_iStuckMax = cStuck.IntValue; g_fDistMax = cDistMax.FloatValue;
+}
+
+// ===== 导航区 =====
+// 剔除避让区；检查点区按原版保留（未启用）
+public Action Timer_FilterAreas(Handle t) {
+    for (int i = hAreas.Length - 1; i >= 0; i--) {
+        Address area = hAreas.Get(i);
+        if (area == Address_Null || (L4D_GetNavArea_AttributeFlags(area) & NAV_BASE_AVOID)) hAreas.Erase(i);
     }
     return Plugin_Stop;
 }
 
-public void Event_PlayerHurt(Event event, const char[] name, bool dont_broadcast)
-{
-	if(!h_Cvar_Alone.BoolValue)
-		return;
-	int victim = GetClientOfUserId(GetEventInt(event, "userid"));
-	int attacker = GetClientOfUserId(GetEventInt(event, "attacker"));
-	if (IsValidSurvivor(attacker) && IsValidInfectedBot(victim) && GetEntProp(victim, Prop_Send, "m_zombieClass") == 1)
-	{
-		if( GetEntPropEnt(victim, Prop_Send, "m_tongueVictim") <= 0 )
-			return;
-		int damage = GetEventInt(event, "dmg_health");
-		int health = GetEventInt(event, "health") - damage * 5;
-		if (health < 1)
-			health = 0;
-		SetEntityHealth(victim, health);
-	}
+// ===== 刷点流水线 =====
+public Action L4D_OnFirstSurvivorLeftSafeArea(int client) {
+    g_fNextSpawn = -1.0;
+    if (CountdownRunning()) CountdownStop();
+    g_iRetry = 0;
+    CreateTimer(0.0, Timer_FirstSpawn, _, TIMER_FLAG_NO_MAPCHANGE);
+    return Plugin_Continue;
 }
 
-stock void FindSurvivorNearNavAreas()
-{
-    if (g_i_NearAreaScanIdx == 0)
-	{
-        h_ArrayList_NearAreas.Clear();
+public Action Timer_FirstSpawn(Handle t) {
+    if (!L4D_HasAnySurvivorLeftSafeArea()) {
+        if (++g_iRetry <= 10) CreateTimer(0.1, Timer_FirstSpawn, _, TIMER_FLAG_NO_MAPCHANGE);
+        else g_fNextSpawn = GetGameTime();
+        return Plugin_Stop;
     }
-    int i_ProcessedCount = 0;
-    float f_SpawnPos[3], f_SurvivorPos[3];
-    int i_TargetSurvivor = GetFirstValidSurvivor();
-    while (g_i_NearAreaScanIdx < h_ArrayList_AllNavAreas.Length && i_ProcessedCount < g_i_NavAreaScanPerFrame)
-    {
-        Address h_NavArea = h_ArrayList_AllNavAreas.Get(g_i_NearAreaScanIdx);
-		L4D_FindRandomSpot(h_NavArea, f_SpawnPos);
-        for (int i_SurvivorIdx = 1; i_SurvivorIdx <= MaxClients; i_SurvivorIdx++)
-		{
-            if (!IsValidSurvivor(i_SurvivorIdx) || !IsPlayerAlive(i_SurvivorIdx) || IsSurvivorPinned(i_SurvivorIdx)) continue;
-            GetClientAbsOrigin(i_SurvivorIdx, f_SurvivorPos);
-            float f_DistThreshold = (i_SurvivorIdx == i_TargetSurvivor) ? g_f_SpawnDistance : SURVIVOR_DIST_THRESHOLD;
-            if (GetVectorDistance(f_SpawnPos, f_SurvivorPos) < f_DistThreshold)
-            {
-                h_ArrayList_NearAreas.Push(h_NavArea);
-                break;
+    g_iRetry = 0;
+    StartWave();
+    return Plugin_Stop;
+}
+
+void StartWave() {
+    if (!L4D_HasAnySurvivorLeftSafeArea()) { g_bLate = false; return; }
+
+    g_iRequeue = 0; g_bLate = true;
+    int cur = 0;
+    for (int i = 1; i <= MaxClients; i++) if (IsInfBot(i) && IsPlayerAlive(i)) cur++;
+    g_iMaxSpawn = g_iLimit - cur;
+    g_fDist = DIST_DEFAULT;
+    BuildPool();
+
+    int surv = 0, bots = 0;
+    for (int i = 1; i <= MaxClients; i++) {
+        if (!IsClientInGame(i)) continue;
+        if (IsSurvivor(i)) surv++;
+        else if (IsInfBot(i)) bots++;
+    }
+    int total = surv + bots + g_iMaxSpawn;
+    if (total > ENTITY_LIMIT) g_iMaxSpawn -= total - ENTITY_LIMIT;
+
+    if (g_iMaxSpawn > 0 || g_iRequeue > 0) {
+        hValid.Clear();
+        if (!g_bTask) { g_bTask = true; RequestFrame(ScanAreas); }
+    }
+    if (CountdownRunning()) CountdownStop();
+}
+
+// 全图导航区分帧扫描：收集领头生还者搜索半径内、其他生还者附近的区域
+stock void ScanAreas() {
+    if (!g_iAreaIdx) hNear.Clear();
+    RefreshSurvs();
+
+    int target = LeadSurvivor();
+    int surv[MAX_CLIENTS], n = 0;
+    for (int i = 1; i <= MaxClients; i++) {
+        if (g_bAlive[i] && !IsPinned(i)) surv[n++] = i;
+    }
+
+    int processed = 0;
+    float pos[3];
+    while (g_iAreaIdx < hAreas.Length && processed < g_iScan) {
+        Address area = hAreas.Get(g_iAreaIdx);
+        if (area == Address_Null) { g_iAreaIdx++; processed++; continue; }
+        L4D_FindRandomSpot(area, pos);
+        for (int k = 0; k < n; k++) {
+            int s = surv[k];
+            float limit = (s == target) ? g_fDist : SURV_DIST;
+            if (GetVectorDistance(pos, g_fOrigin[s]) < limit) { hNear.Push(area); break; }
+        }
+        g_iAreaIdx++; processed++;
+    }
+
+    if (g_iAreaIdx >= hAreas.Length) { g_iAreaIdx = 0; g_bTask = false; RequestFrame(BeginFilter); }
+    else RequestFrame(ScanAreas);
+}
+
+void BeginFilter() { g_iValidIdx = 0; g_bFinding = true; hValid.Clear(); }
+void StopFilter() { g_bFinding = false; g_iValidIdx = 0; hValid.Clear(); }
+
+public void OnGameFrame() {
+    if (!g_bFinding) return;
+    RefreshSurvs();
+
+    int processed = 0, len = hNear.Length;
+    float pos[3];
+    float base = g_fDist + NAV_RANGE;
+
+    while (g_iValidIdx < len && processed < g_iProc) {
+        Address area = hNear.Get(g_iValidIdx);
+        if (area == Address_Null) { g_iValidIdx++; processed++; continue; }
+        L4D_FindRandomSpot(area, pos);
+
+        int closest; float cdist;
+        if (!TooClose(pos) && !IsVisible(pos, area, closest, cdist, true) && closest != -1) {
+            Address sarea = L4D_GetLastKnownArea(closest);
+            if (L4D2_NavAreaBuildPath(area, sarea, base, TEAM_INFECTED, false) && !IsStuckPos(pos)) {
+                hValid.PushArray(pos, 3);
             }
         }
-        g_i_NearAreaScanIdx++;
-        i_ProcessedCount++;
+        g_iValidIdx++; processed++;
     }
-    if (g_i_NearAreaScanIdx >= h_ArrayList_AllNavAreas.Length)
-	{
-        g_i_NearAreaScanIdx = 0;
-        g_b_FrameTaskLock = false;
-        RequestFrame(StartFrameBasedSpawnAreaFilter);
+
+    if (g_iValidIdx >= len) {
+        if (g_iMaxSpawn > 0 || g_iRequeue > 0) RequestFrame(DoSpawn);
+        g_bFinding = false;
     }
-	else
-	{
-        RequestFrame(FindSurvivorNearNavAreas);
-    }
-}
-// 校验：幸存者是否被控制（舌头/扑击/骑乘等）
-stock bool IsSurvivorPinned(int client)
-{
-    return (GetEntPropEnt(client, Prop_Send, "m_tongueOwner") > 0) ||
-           (GetEntPropEnt(client, Prop_Send, "m_pounceAttacker") > 0) ||
-           (GetEntPropEnt(client, Prop_Send, "m_carryAttacker") > 0) ||
-           (GetEntPropEnt(client, Prop_Send, "m_pummelAttacker") > 0) ||
-           (GetEntPropEnt(client, Prop_Send, "m_jockeyAttacker") > 0);
-}
-void StartFrameBasedSpawnAreaFilter() {
-    g_i_ValidAreaScanIdx = 0;
-    g_b_IsFindingSpawnArea = true;
-    h_ArrayList_ValidSpawnPositions.Clear();
 }
 
-void StopFrameBasedSpawnAreaFilter() {
-    g_b_IsFindingSpawnArea = false;
-    g_i_ValidAreaScanIdx = 0;
-    h_ArrayList_ValidSpawnPositions.Clear();
+public void DoSpawn() {
+    if (g_iMaxSpawn + g_iRequeue <= 0) return;
+    RefreshSurvs();
+
+    while (hValid.Length > 0 && g_iMaxSpawn + g_iRequeue > 0) {
+        float pos[3];
+        if (!TakePos(pos)) break;
+
+        Address area = L4D_GetNearestNavArea(pos, NAV_RANGE, false, false, false, TEAM_INFECTED);
+        int dc; float dd;
+        if (IsVisible(pos, area, dc, dd, true)) continue;
+
+        // Tank 在场时允许流程后方刷特；特感上限 ≤2 时全模式禁止，否则按模式概率放行
+        if (!L4D2_IsTankInPlay() && IsBehindFlow(area)) {
+            if (g_iLimit <= 2) continue;
+            float chance = (cAlone.BoolValue || cHunter.BoolValue) ? 0.25 : cBack.FloatValue;
+            if (chance <= 0.0 || GetRandomFloat(0.0, 1.0) > chance) continue;
+        }
+
+        int bot = CreateInfected(cHunter.BoolValue ? Z_HUNTER : PickClass());
+        if (bot == -1 || !IsClientInGame(bot)) continue;
+
+        if (g_iRequeue > 0) g_iRequeue--;
+        else if (g_iMaxSpawn > 0) g_iMaxSpawn--;
+
+        g_fLastPos[bot] = pos;
+        TeleportEntity(bot, pos, NULL_VECTOR, NULL_VECTOR);
+        L4D_WarpToValidPositionIfStuck(bot);
+        g_iStuck[bot] = 0;
+    }
+
+    if (g_iMaxSpawn + g_iRequeue > 0) ExpandAndRetry();
+}
+
+void ExpandAndRetry() {
+    StopFilter();
+    if (g_fDist >= g_fDistMax) g_fDist = DIST_DEFAULT;
+    else { g_fDist += DIST_STEP; BeginFilter(); }
+    if (!g_bTask) { g_bTask = true; RequestFrame(ScanAreas); }
+}
+
+// 随机取点，取出即删
+static bool TakePos(float pos[3]) {
+    int len = hValid.Length;
+    if (!len) return false;
+    int idx = GetRandomInt(0, len - 1);
+    hValid.GetArray(idx, pos, 3);
+    hValid.Erase(idx);
+    return true;
+}
+
+// ===== 类型池与创建 =====
+stock void BuildPool() {
+    hPool.Clear();
+    bool alone = cAlone.BoolValue;
+
+    int counts[Z_COUNT] = {0, 0, 0, 0, 0, 0, 0};
+    for (int i = 1; i <= MaxClients; i++) {
+        if (!IsClientInGame(i) || GetClientTeam(i) != TEAM_INFECTED) continue;
+        int z = GetEntProp(i, Prop_Send, "m_zombieClass");
+        if (z >= Z_SMOKER && z <= Z_CHARGER) counts[z]++;
+    }
+
+    for (int z = Z_SMOKER; z <= Z_CHARGER; z++) {
+        if (alone && (z == Z_BOOMER || z == Z_SPITTER)) continue;  // Alone 模式硬禁
+        int n = ClassLimit(z) - counts[z];
+        for (int a = 0; a < n; a++) hPool.Push(z);
+    }
+}
+
+stock int PickClass() {
+    int len = hPool.Length;
+    if (len <= 0) return Z_HUNTER;
+    int idx = GetRandomInt(0, len - 1);
+    int z = hPool.Get(idx);
+    if (z == Z_BOOMER || z == Z_SPITTER) {  // Boomer/Spitter 二次重抽，降低出现率
+        idx = GetRandomInt(0, len - 1);
+        z = hPool.Get(idx);
+    }
+    hPool.Erase(idx);
+    return z;
+}
+
+static int ClassLimit(int z) {
+    static ConVar limit[Z_COUNT];
+    if (!limit[z]) {
+        char name[16];
+        Format(name, sizeof name, "z_%s_limit", zNames[z]);
+        limit[z] = FindConVar(name);
+        if (!limit[z]) return 0;  // 找不到时下次重试，不缓存空结果
+    }
+    return limit[z].IntValue;
+}
+
+int CreateInfected(int z) {
+    int bot = SDKCall(hCreateBot[z], zBotNames[z]);
+    if (bot <= 0 || bot > MaxClients || !IsClientInGame(bot)) return bot;
+
+    SetEntityModel(bot, zModels[z]);
+    ChangeClientTeam(bot, TEAM_INFECTED);
+    SetEntProp(bot, Prop_Send, "m_usSolidFlags", 16);
+    SetEntProp(bot, Prop_Send, "movetype", 2);
+    SetEntProp(bot, Prop_Send, "deadflag", 0);
+    SetEntProp(bot, Prop_Send, "m_lifeState", 1);
+    SetEntProp(bot, Prop_Send, "m_iObserverMode", 0);
+    SetEntProp(bot, Prop_Send, "m_iPlayerState", 0);
+    SetEntProp(bot, Prop_Send, "m_zombieState", 0);
+    DispatchSpawn(bot);
+    ActivateEntity(bot);
+    return bot;
+}
+
+static void PrecacheModels() {
+    for (int z = Z_SMOKER; z <= Z_CHARGER; z++) {
+        if (!IsModelPrecached(zModels[z])) PrecacheModel(zModels[z], true);
+    }
+}
+
+// ===== 卡死巡检与重置 =====
+public Action Timer_Tick(Handle t) {
+    RefreshSurvs();
+
+    if (g_bLate && g_iMaxSpawn <= 0 && g_fNextSpawn < 0.0) {
+        hPool.Clear();
+        if (CountdownRunning()) CountdownStop();
+        float wait = RespawnDelay();
+        if (cHud.BoolValue) CountdownStart(wait);
+        g_fNextSpawn = GetGameTime() + wait;
+        g_bLate = false;
+    }
+
+    g_iTick++;
+    bool checkDoors = (g_iTick % DOOR_TICKS == 0);
+    for (int i = 1; i <= MaxClients; i++) {
+        if (!IsInfBot(i) || !IsPlayerAlive(i) || IsPinning(i)) { g_iStuck[i] = 0; continue; }
+
+        float pos[3];
+        GetClientAbsOrigin(i, pos);
+
+        if (checkDoors) {
+            int door = L4D_FindEntityByClassnameNearest("prop_door_rotating", pos, DOOR_DIST);
+            if (door > 0) SDKHooks_TakeDamage(door, i, i, DOOR_DMG, DOOR_DMG_TYPE, _, pos);
+        }
+
+        Address area = L4D_GetNearestNavArea(pos, 300.0, false, false, false, 3);
+        int dc; float dd;
+        if (!IsVisible(pos, area, dc, dd, false) || GetVectorDistance(g_fLastPos[i], pos) < STUCK_MOVE) {
+            HandleStuck(i);
+            L4D_WarpToValidPositionIfStuck(i);
+        } else g_iStuck[i] = 0;
+    }
+
+    if (g_fNextSpawn >= 0.0 && GetGameTime() >= g_fNextSpawn) {
+        g_fNextSpawn = -1.0;
+        StartWave();
+    }
+    return Plugin_Continue;
+}
+
+static void HandleStuck(int i) {
+    if (g_iStuck[i] > g_iStuckMax) {
+        g_fDist = DIST_DEFAULT;
+        g_iStuck[i] = -1000;
+        g_iRequeue++;
+        hPool.Push(GetEntProp(i, Prop_Send, "m_zombieClass"));
+        KickClient(i);
+        RequestFrame(BeginFilter);
+    } else g_iStuck[i] += STUCK_STEP;
+}
+
+void ResetAll(bool kick = false) {
+    g_bTask = false; g_bFinding = false; g_bLate = false;
+    g_iValidIdx = 0; g_iAreaIdx = 0; g_iMaxSpawn = 0; g_iRequeue = 0; g_iRetry = 0;
+    g_fNextSpawn = -1.0;
+    hNear.Clear(); hPool.Clear(); hValid.Clear();
+    if (CountdownRunning()) CountdownStop();
+    if (!kick) return;
+
+    for (int i = 1; i <= MaxClients; i++) {
+        if (IsInfBot(i)) {
+            g_iStuck[i] = 0;
+            if (IsClientInGame(i) && !IsClientInKickQueue(i)) KickClient(i);
+        }
+        if (!L4D_HasAnySurvivorLeftSafeArea() && IsSurvivor(i) && !IsPlayerAlive(i)) L4D_RespawnPlayer(i);
+    }
+}
+
+// ===== 可见性 / 寻路 / 射线 =====
+// 返回 true 表示过近或可被看见，不应在此生成
+stock bool IsVisible(const float pos[3], Address area, int &closest, float &cdist, bool checkMin) {
+    closest = -1; cdist = 999999.0;
+    float check[3];
+    check = pos;
+    check[2] += Z_OFFSET;
+
+    for (int i = 1; i <= MaxClients; i++) {
+        if (!g_bAlive[i]) continue;
+        float d = GetVectorDistance(pos, g_fOrigin[i]);
+        if (d < cdist) { cdist = d; closest = i; }
+        if (checkMin && d < g_fMinDist) return true;
+        if (L4D2_IsVisibleToPlayer(i, TEAM_SURVIVOR, TEAM_INFECTED, area, check)) return true;
+        TR_TraceRayFilter(g_fOrigin[i], check, MASK_VISIBLE, RayType_EndPoint, TraceFilter, i);
+        if (!TR_DidHit()) return true;
+    }
+    return false;
+}
+
+// 四条体对角线从脚向头打 NPC 固体笔刷
+static bool IsStuckPos(float pos[3]) {
+    for (int i = 0; i < 4; i++) {
+        float sx = (i & 1) ? 1.0 : -1.0;
+        float sy = (i & 2) ? 1.0 : -1.0;
+        float a[3], b[3];
+        a[0] = pos[0] + sx * 20.0; b[0] = pos[0] - sx * 20.0;
+        a[1] = pos[1] + sy * 20.0; b[1] = pos[1] - sy * 20.0;
+        a[2] = pos[2] + 10.0; b[2] = pos[2] + 70.0;
+        TR_TraceRayFilter(a, b, MASK_NPCSOLID_BRUSHONLY, RayType_EndPoint, TraceFilter);
+        if (TR_DidHit()) return true;
+    }
+    return false;
+}
+
+// 忽略玩家与可穿过的物理障碍；普通实体一律挡射线
+stock bool TraceFilter(int e, int mask) {
+    if (e <= MaxClients || !IsValidEntity(e)) return false;
+
+    char cls[20];
+    GetEntityClassname(e, cls, sizeof cls);
+    if (strcmp(cls, "env_physics_blocker") == 0) {
+        int bt = GetEntProp(e, Prop_Data, "m_nBlockType");
+        return !(bt == 1 || bt == 2);
+    }
+    return true;
+}
+
+static bool TooClose(const float pos[3]) {
+    float p[3];
+    for (int i = 0; i < hValid.Length; i++) {
+        hValid.GetArray(i, p, 3);
+        if (GetVectorDistance(pos, p) < MIN_POS_DIST) return true;
+    }
+    return false;
+}
+
+// ===== 查询工具 =====
+static void RefreshSurvs() {
+    for (int i = 1; i <= MaxClients; i++) {
+        g_bAlive[i] = IsSurvivor(i) && IsPlayerAlive(i);
+        if (g_bAlive[i]) GetClientAbsOrigin(i, g_fOrigin[i]);
+    }
+}
+
+// Flow 最高且状态有效的生还者，作为本轮搜索的主要目标
+static int LeadSurvivor() {
+    int best = -1;
+    float bestFlow = -1.0;
+    for (int i = 1; i <= MaxClients; i++) {
+        if (!IsSurvivor(i) || !IsPlayerAlive(i)) continue;
+        if (L4D_IsPlayerIncapacitated(i) || L4D_IsPlayerHangingFromLedge(i)) continue;
+        float flow = L4D2Direct_GetFlowDistance(i);
+        if (flow > bestFlow) { bestFlow = flow; best = i; }
+    }
+    return best;
+}
+
+// Flow 最低的有效存活生还者，即走在队伍最后的人
+static int TrailSurvivor() {
+    int best = -1;
+    float lowest = 999999.0;
+    for (int i = 1; i <= MaxClients; i++) {
+        if (!IsSurvivor(i) || !IsPlayerAlive(i)) continue;
+        if (L4D_IsPlayerIncapacitated(i) || L4D_IsPlayerHangingFromLedge(i)) continue;
+        float flow = L4D2Direct_GetFlowDistance(i);
+        if (flow > 0.0 && flow < lowest) { lowest = flow; best = i; }
+    }
+    return best;
+}
+
+static bool IsBehindFlow(Address area) {
+    int trail = TrailSurvivor();
+    if (trail == -1) return false;
+    float spawnFlow = L4D2Direct_GetTerrorNavAreaFlow(area);
+    float survFlow = L4D2Direct_GetFlowDistance(trail);
+    if (spawnFlow <= 0.0 || survFlow <= 0.0) return false;  // Flow 无效时不做方向过滤
+    return spawnFlow < survFlow;
+}
+
+static bool IsPinned(int c) {
+    return GetEntPropEnt(c, Prop_Send, "m_tongueOwner") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_pounceAttacker") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_carryAttacker") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_pummelAttacker") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_jockeyAttacker") > 0;
+}
+
+static bool IsPinning(int c) {
+    return GetEntPropEnt(c, Prop_Send, "m_tongueVictim") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_jockeyVictim") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_pounceVictim") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_pummelVictim") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_carryVictim") > 0;
+}
+
+static bool IsInfBot(int c) {
+    if (c <= 0 || c > MaxClients || !IsClientInGame(c) || !IsFakeClient(c)) return false;
+    int z = GetEntProp(c, Prop_Send, "m_zombieClass");
+    return GetClientTeam(c) == TEAM_INFECTED && z >= Z_SMOKER && z <= Z_CHARGER;
+}
+
+static bool IsSurvivor(int c) {
+    return c > 0 && c <= MaxClients && IsClientInGame(c) && GetClientTeam(c) == TEAM_SURVIVOR;
+}
+
+static float RespawnDelay() {
+    float mult = RESPAWN_MULT + float(g_iLimit - 6) * 0.1;
+    if (mult > RESPAWN_MULT) mult = RESPAWN_MULT;
+    float v = g_fInterval * mult;
+    return v < 1.0 ? 1.0 : v;
 }
 
 // 强制特感激进模式
-public Action L4D_OnGetScriptValueInt(const char[] s_Key, int &i_RetVal) {
-    if ((strcmp(s_Key, "cm_ShouldHurry", false) == 0 || strcmp(s_Key, "cm_AggressiveSpecials", false) == 0) && i_RetVal != 1) {
-        i_RetVal = 1;
+public Action L4D_OnGetScriptValueInt(const char[] key, int &ret) {
+    if ((strcmp(key, "cm_ShouldHurry", false) == 0 || strcmp(key, "cm_AggressiveSpecials", false) == 0) && ret != 1) {
+        ret = 1;
         return Plugin_Handled;
     }
     return Plugin_Continue;
 }
 
-public void OnGameFrame()
-{
-	if (!g_b_IsFindingSpawnArea)
-	{
-		return;
-	}
-    int i_ProcessedCount = 0;
-    int i_NearAreasLen = h_ArrayList_NearAreas.Length;
-	float f_SpawnPos[3];
-	Address h_NavArea;
-	float f_BaseSpawnDist = g_f_SpawnDistance + NAV_SEARCH_RANGE;
-    while (g_i_ValidAreaScanIdx < i_NearAreasLen && i_ProcessedCount < g_i_MaxProcessPerFrame)
-    {
-        h_NavArea = h_ArrayList_NearAreas.Get(g_i_ValidAreaScanIdx);
-		L4D_FindRandomSpot(h_NavArea, f_SpawnPos);
-		if(!IsTooCloseToExistingPositions(f_SpawnPos))
-		{
-			int i_ClosestSurvivor;
-			float f_ClosestDist;
-			if(!IsPositionVisibleToAllAliveSurvivor(f_SpawnPos, h_NavArea, i_ClosestSurvivor, f_ClosestDist, true) && i_ClosestSurvivor != -1)
-			{
-				Address h_SurvivorNavArea = L4D_GetLastKnownArea(i_ClosestSurvivor);
-				if (L4D2_NavAreaBuildPath(h_NavArea, h_SurvivorNavArea, f_BaseSpawnDist, TEAM_INFECTED, false)  && !IsPositionStuck(f_SpawnPos))
-				{
-					h_ArrayList_ValidSpawnPositions.PushArray(f_SpawnPos, 3);
-				}
-			}
-		}
-		g_i_ValidAreaScanIdx++;
-		i_ProcessedCount++;
-    }
-    if (g_i_ValidAreaScanIdx >= i_NearAreasLen)
-	{
-        if (g_i_MaxSpawnCount > 0 || g_i_TeleportQueueIndex > 0)
-		{
-            RequestFrame(ProcessInfectedSpawn);
-        }
-        g_b_IsFindingSpawnArea = false;
-    }
-}
-
-public void ProcessInfectedSpawn()
-{
-    if (g_i_MaxSpawnCount + g_i_TeleportQueueIndex <= 0) {
-        return;
-    }
-    while (h_ArrayList_ValidSpawnPositions.Length > 0 && (g_i_MaxSpawnCount + g_i_TeleportQueueIndex) > 0)
-    {
-        float f_SpawnPos[3];
-        if (!GetRandomValidPositionFromCache(f_SpawnPos)) {
-            break;
-        }
-        Address NavArea = L4D_GetNearestNavArea(f_SpawnPos, NAV_SEARCH_RANGE, false, false, false, TEAM_INFECTED);
-		int i_DummyClient;
-		float f_DummyDist;
-        if (IsPositionVisibleToAllAliveSurvivor(f_SpawnPos, NavArea, i_DummyClient, f_DummyDist, true))
-		{
-            continue;
-        }
-		// Tank在场时允许流程后方刷特；特感上限小于2时所有模式禁止，否则按各模式概率保留。
-		if (!L4D2_IsTankInPlay() && IsAreaBehindSurvivorFlow(NavArea))
-		{
-			if (g_i_SiLimit <= 2)
-			{
-				continue;
-			}
-			float f_BackSpawnChance = (h_Cvar_Alone.BoolValue || h_Cvar_Hunter.BoolValue) ? 0.25 : h_Cvar_BackSpawnChance.FloatValue;
-			if (f_BackSpawnChance <= 0.0 || GetRandomFloat(0.0, 1.0) > f_BackSpawnChance)
-			{
-				continue;
-			}
-		}
-		int i_InfectedType;
-		if(h_Cvar_Hunter.BoolValue)
-		{
-			i_InfectedType = 3;
-		}
-		else
-		{
-			i_InfectedType = SelectRandomInfectedType();
-		}
-        int i_SpawnedClient = CreateInfected(g_sz_InfectedNames[i_InfectedType]);
-        if (i_SpawnedClient == -1 || !IsClientInGame(i_SpawnedClient)) {
-            continue;
-        }
-        if (g_i_TeleportQueueIndex > 0) {
-            g_i_TeleportQueueIndex--;
-        } else if (g_i_MaxSpawnCount > 0) {
-            g_i_MaxSpawnCount--;
-        }
-        InitInfectedSpawnState(i_SpawnedClient, f_SpawnPos);
-    }
-    if ((g_i_MaxSpawnCount + g_i_TeleportQueueIndex) > 0) {
-        AdjustSpawnDistanceAndRetry();
-    }
-}
-
-void AdjustSpawnDistanceAndRetry()
-{
-    StopFrameBasedSpawnAreaFilter();
-    if (g_f_SpawnDistance >= g_f_SpawnDistMax)
-    {
-        g_f_SpawnDistance = SPAWN_DIST_DEFAULT;
-        if(!g_b_FrameTaskLock)
-        {
-            g_b_FrameTaskLock = true;
-            RequestFrame(FindSurvivorNearNavAreas);
-        }
-    }
-    else
-    {
-        g_f_SpawnDistance += SPAWN_DIST_STEP;
-        StartFrameBasedSpawnAreaFilter();
-        if(!g_b_FrameTaskLock)
-        {
-            g_b_FrameTaskLock = true;
-            RequestFrame(FindSurvivorNearNavAreas);
-        }
-    }
-}
-
-static bool GetRandomValidPositionFromCache(float f_SpawnPos[3])
-{
-    int arrayLen = h_ArrayList_ValidSpawnPositions.Length;
-    if (arrayLen == 0) return false;
-    int i_RandomIdx = GetRandomInt(0, arrayLen - 1);
-    h_ArrayList_ValidSpawnPositions.GetArray(i_RandomIdx, f_SpawnPos, 3);
-    h_ArrayList_ValidSpawnPositions.Erase(i_RandomIdx);
-    return true;
-}
-
-public Action Timer_CheckInfectedStuck(Handle h_Timer)
-{
-    if (g_b_IsLateSpawn && g_i_MaxSpawnCount <= 0 && g_f_NextRespawnTime < 0.0)
-    {
-		h_ArrayList_AvailableInfectedClasses.Clear();
-		if (SpawnCountdown_IsRunning())
-		{
-			SpawnCountdown_Stop();
-		}
-
-		float totalWait = GetRespawnInterval();
-		if(Hud_Text.BoolValue)
-		{
-			SpawnCountdown_Start(totalWait);
-		}
-		g_f_NextRespawnTime = GetGameTime() + totalWait;
-
-		g_b_IsLateSpawn = false;
-    }
-    g_i_StuckTickCount++;
-    bool b_CheckDoors = (g_i_StuckTickCount % DOOR_CHECK_TICKS == 0);
-    for (int i_Client = 1; i_Client <= MaxClients; i_Client++)
-    {
-        if (!IsValidInfectedBot(i_Client) || !IsPlayerAlive(i_Client) || IsInfectedPinningSomeone(i_Client))
-        {
-            g_i_InfectedStuckCount[i_Client] = 0;
-            continue;
-        }
-        float f_CurrentPos[3];
-        GetClientAbsOrigin(i_Client, f_CurrentPos);
-		if (b_CheckDoors)
-		{
-			int i_DoorEnt = L4D_FindEntityByClassnameNearest("prop_door_rotating", f_CurrentPos, DOOR_DAMAGE_DIST);
-			if (i_DoorEnt > 0)
-			{
-				SDKHooks_TakeDamage(i_DoorEnt, i_Client, i_Client, DOOR_DAMAGE, DOOR_DMG_TYPE, _, f_CurrentPos);
-			}
-		}
-		Address h_SpawnArea = L4D_GetNearestNavArea(f_CurrentPos, 300.0, false, false, false, 3);
-        bool b_IsStuck = (!IsInfectedVisible(f_CurrentPos, h_SpawnArea))
-                      || GetVectorDistance(g_f_InfectedLastPos[i_Client], f_CurrentPos) < STUCK_MOVE_THRESHOLD;
-        if (b_IsStuck)
-		{           
-			ProcessInfectedStuck(i_Client);
-			L4D_WarpToValidPositionIfStuck(i_Client);
-		}
-        else
-		{
-            g_i_InfectedStuckCount[i_Client] = 0;
-		}
-    }
-	if (g_f_NextRespawnTime >= 0.0 && GetGameTime() >= g_f_NextRespawnTime)
-	{
-		g_f_NextRespawnTime = -1.0;
-		TriggerNewInfectedSpawn();
-	}
-    return Plugin_Continue;
-}
-
-void ProcessInfectedStuck(int i_Client)
-{
-    if (g_i_InfectedStuckCount[i_Client] > g_i_StuckMaxCount)
-	{
-        g_f_SpawnDistance = SPAWN_DIST_DEFAULT;
-        g_i_InfectedStuckCount[i_Client] = -1000;
-        g_i_TeleportQueueIndex++;
-        h_ArrayList_AvailableInfectedClasses.Push(GetEntProp(i_Client, Prop_Send, "m_zombieClass"));
-		KickClient(i_Client);
-        RequestFrame(StartFrameBasedSpawnAreaFilter);
-    }
-	else
-	{
-        g_i_InfectedStuckCount[i_Client] += STUCK_COUNT_STEP;
-    }
-}
-
-void ResetPluginStatus(bool b_KickInfectedBots = false)
-{
-    g_b_FrameTaskLock = false;
-	g_b_IsFindingSpawnArea = false;
-    g_i_ValidAreaScanIdx = 0;
-	g_i_NearAreaScanIdx = 0;
-	g_i_MaxSpawnCount = 0;
-    g_i_TeleportQueueIndex = 0;
-	g_b_IsLateSpawn = false;
-	g_f_NextRespawnTime = -1.0;
-	g_i_FirstSpawnRetry = 0;
-    h_ArrayList_NearAreas.Clear();
-    h_ArrayList_AvailableInfectedClasses.Clear();
-    h_ArrayList_ValidSpawnPositions.Clear();
-	if (SpawnCountdown_IsRunning())
-	{
-		SpawnCountdown_Stop();
-	}
-	if (!b_KickInfectedBots)
-		return;
-    for (int i_Client = 1; i_Client <= MaxClients; i_Client++)
-	{
-        if (IsValidInfectedBot(i_Client))
-		{
-            g_i_InfectedStuckCount[i_Client] = 0;
-            if (IsClientInGame(i_Client) && !IsClientInKickQueue(i_Client)) {
-                KickClient(i_Client);
-            }
-        }
-        if (!L4D_HasAnySurvivorLeftSafeArea() && IsValidSurvivor(i_Client) && !IsPlayerAlive(i_Client))
-		{
-            L4D_RespawnPlayer(i_Client);
-        }
-    }
-}
-
-void TriggerNewInfectedSpawn()
-{
-    if (!L4D_HasAnySurvivorLeftSafeArea())
-	{
-        g_b_IsLateSpawn = false;
-        return;
-    }
-    g_i_TeleportQueueIndex = 0;
-	g_b_IsLateSpawn = true;
-	g_i_MaxSpawnCount = g_i_SiLimit - GetCurrentSpecialCount();
-	g_f_SpawnDistance = SPAWN_DIST_DEFAULT;
-	InitAvailableInfectedClasses();
-	int totalCount = GetInGameSurvivorCount() + GetAllInfectedCount() + g_i_MaxSpawnCount;
-	if (totalCount > TOTAL_ENTITY_LIMIT) {
-		int exceed = totalCount - TOTAL_ENTITY_LIMIT;
-		g_i_MaxSpawnCount = g_i_MaxSpawnCount - exceed;
-	}
-
-	if (g_i_MaxSpawnCount > 0 || g_i_TeleportQueueIndex > 0) {
-		h_ArrayList_ValidSpawnPositions.Clear();
-		if(!g_b_FrameTaskLock)
-        {
-            g_b_FrameTaskLock = true;
-            RequestFrame(FindSurvivorNearNavAreas);
-        }
-	}
-	if (SpawnCountdown_IsRunning())
-	{
-		SpawnCountdown_Stop();
-	}
-}
-
-stock void InitAvailableInfectedClasses() {
-    h_ArrayList_AvailableInfectedClasses.Clear();
-    bool b_Alonemode = h_Cvar_Alone.BoolValue;    // 新增：实时读
-    for (int i = 1; i <= 6; i++) {
-        if (b_Alonemode && (i == 2 || i == 4))    // 新增：Alone 模式硬禁 boomer/spitter
-            continue;
-        int CurrentCount = GetInfectedCurrentCount(i);
-        int MaxLimit = GetInfectedMaxLimit(i);
-        int ArrayLimit = MaxLimit - CurrentCount;
-        if (ArrayLimit <= 0) continue;
-        for (int a = 1; a <= ArrayLimit; a++) {
-            h_ArrayList_AvailableInfectedClasses.Push(i);
-        }
-    }
-}
-
-stock void InitInfectedSpawnState(int i_Client, float f_SpawnPos[3]) {
-    g_f_InfectedLastPos[i_Client] = f_SpawnPos;
-    TeleportEntity(i_Client, f_SpawnPos, NULL_VECTOR, NULL_VECTOR);
-    L4D_WarpToValidPositionIfStuck(i_Client);
-    g_i_InfectedStuckCount[i_Client] = 0;
-}
-
-stock void PrecacheInfectedModels() {
-    PrecacheModelIfNeed(MODEL_SMOKER);
-    PrecacheModelIfNeed(MODEL_BOOMER);
-    PrecacheModelIfNeed(MODEL_HUNTER);
-    PrecacheModelIfNeed(MODEL_SPITTER);
-    PrecacheModelIfNeed(MODEL_JOCKEY);
-    PrecacheModelIfNeed(MODEL_CHARGER);
-}
-
-stock void PrecacheModelIfNeed(const char[] sModelPath) {
-    if (!IsModelPrecached(sModelPath)) {
-        PrecacheModel(sModelPath, true);
-    }
-}
-
-stock int SelectRandomInfectedType() {
-    if (h_ArrayList_AvailableInfectedClasses == null || h_ArrayList_AvailableInfectedClasses.Length <= 0) {
-        return 3;
-    }
-
-    int i_RandomIdx = GetRandomInt(0, h_ArrayList_AvailableInfectedClasses.Length - 1);
-    int i_Type = h_ArrayList_AvailableInfectedClasses.Get(i_RandomIdx);
-    if (i_Type == 2 || i_Type == 4)
-	{
-        i_RandomIdx = GetRandomInt(0, h_ArrayList_AvailableInfectedClasses.Length - 1);
-        i_Type = h_ArrayList_AvailableInfectedClasses.Get(i_RandomIdx);
-    }
-
-    h_ArrayList_AvailableInfectedClasses.Erase(i_RandomIdx);
-    return i_Type;
-}
-
-stock bool IsAreaBehindSurvivorFlow(Address h_NavArea)
-{
-	int i_TrailingSurvivor = GetLastFlowSurvivor();
-	if (i_TrailingSurvivor == -1)
-	{
-		return false;
-	}
-	float f_SpawnFlow = L4D2Direct_GetTerrorNavAreaFlow(h_NavArea);
-	float f_SurvivorFlow = L4D2Direct_GetFlowDistance(i_TrailingSurvivor);
-	// Flow 无效时不做方向过滤，避免异常 NavArea 导致无点可刷。
-	if (f_SpawnFlow <= 0.0 || f_SurvivorFlow <= 0.0)
-	{
-		return false;
-	}
-	return f_SpawnFlow < f_SurvivorFlow - FLOW_BEHIND_TOLERANCE;
-}
-
-stock bool IsPositionVisibleToAllAliveSurvivor(const float f_TargetPos[3], Address h_NavArea, int &i_ClosestSurvivor, float &f_ClosestDist, bool b_CheckMinDist)
-{
-	i_ClosestSurvivor = -1;
-	f_ClosestDist = 999999.0;
-	float f_SurvivorPos[3], f_CheckPos[3];
-    f_CheckPos = f_TargetPos;
-    f_CheckPos[2] += SPAWN_Z_OFFSET;
-    for (int i_Survivor = 1; i_Survivor <= MaxClients; i_Survivor++)
-    {
-        if (IsValidSurvivor(i_Survivor) && IsPlayerAlive(i_Survivor))
-        {
-            GetClientAbsOrigin(i_Survivor, f_SurvivorPos);
-            float f_CurrDist = GetVectorDistance(f_TargetPos, f_SurvivorPos);
-			if (f_CurrDist < f_ClosestDist)
-			{
-				f_ClosestDist = f_CurrDist;
-				i_ClosestSurvivor = i_Survivor;
-			}
-            if (b_CheckMinDist && f_CurrDist < g_f_SpawnMinDistance)
-                return true;
-			if (L4D2_IsVisibleToPlayer(i_Survivor, TEAM_SURVIVOR, TEAM_INFECTED, h_NavArea, f_CheckPos))
-                return true;
-			TR_TraceRayFilter(f_SurvivorPos, f_CheckPos, MASK_VISIBLE, RayType_EndPoint, TraceFilter_IgnoreInvalid, i_Survivor);
-			if (!TR_DidHit())
-                return true;
-        }
-    }
-	return false;
-}
-
-stock bool IsInfectedVisible(const float f_TargetPos[3], Address h_NavArea)
-{
-	int i_DummyClient;
-	float f_DummyDist;
-	return IsPositionVisibleToAllAliveSurvivor(f_TargetPos, h_NavArea, i_DummyClient, f_DummyDist, false);
-}
-
-stock bool IsPositionStuck(float f_Pos[3])
-{
-	// 四条体对角线：每个角射向对角，方向统一从脚到头
-	for (int i = 0; i < 4; i++)
-	{
-		float fSx = (i & 1) ?  1.0 : -1.0;
-		float fSy = (i & 2) ?  1.0 : -1.0;
-
-		float fStart[3], fEnd[3];
-		fStart[0] = f_Pos[0] + fSx * 20.0;  fEnd[0] = f_Pos[0] - fSx * 20.0;
-		fStart[1] = f_Pos[1] + fSy * 20.0;  fEnd[1] = f_Pos[1] - fSy * 20.0;
-		fStart[2] = f_Pos[2] + 10.0;         fEnd[2] = f_Pos[2] + 70.0;
-
-		if (TraceRayForStuck(fStart, fEnd))
-			return true;
-	}
-	return false;
-}
-
-stock bool TraceRayForStuck(float f_Start[3], float f_End[3]) {
-    TR_TraceRayFilter(f_Start, f_End, MASK_NPCSOLID_BRUSHONLY, RayType_EndPoint, TraceFilter_IgnoreInvalid);
-    return TR_DidHit();
-}
-
-stock bool TraceFilter_IgnoreInvalid(int i_Entity, int i_ContentsMask) {
-    if (i_Entity <= MaxClients || !IsValidEntity(i_Entity)) return false;
-
-    static char s_ClassName[20];
-    GetEntityClassname(i_Entity, s_ClassName, sizeof(s_ClassName));
-    if (strcmp(s_ClassName, "env_physics_blocker") == 0 && !IsValidPhysicsBlocker(i_Entity)) {
-        return false;
-    }
-    return true;
-}
-
-stock bool IsTooCloseToExistingPositions(float f_NewPos[3])
-{
-    if (h_ArrayList_ValidSpawnPositions == null)
-        return false;
-    int i_ExistingCount = h_ArrayList_ValidSpawnPositions.Length;
-    if (i_ExistingCount == 0)
-        return false;
-    float f_ExistingPos[3];
-    for (int i = 0; i < i_ExistingCount; i++)
-    {
-        h_ArrayList_ValidSpawnPositions.GetArray(i, f_ExistingPos, 3);
-        if (GetVectorDistance(f_NewPos, f_ExistingPos) < MIN_SPAWN_POS_DISTANCE)
-            return true;
-    }
-    return false;
-}
-
-stock bool IsValidPhysicsBlocker(int i_Entity) {
-    int i_BlockType = GetEntProp(i_Entity, Prop_Data, "m_nBlockType");
-    return !(i_BlockType == 1 || i_BlockType == 2);
-}
-/*
-static int GetFirstValidSurvivor() {
-    int i_Survivor = L4D_GetHighestFlowSurvivor();
-    if (IsValidSurvivor(i_Survivor) && IsPlayerAlive(i_Survivor) && !L4D_IsPlayerIncapacitated(i_Survivor) && !L4D_IsPlayerHangingFromLedge(i_Survivor)) {
-        return i_Survivor;
-    }
-    return -1;
-}
-*/
-static int GetFirstValidSurvivor() {
-    int i_Best = -1;
-    float f_BestFlow = -1.0;
-    for (int i = 1; i <= MaxClients; i++) {
-        if (!IsValidSurvivor(i) || !IsPlayerAlive(i)) continue;
-        if (L4D_IsPlayerIncapacitated(i) || L4D_IsPlayerHangingFromLedge(i)) continue;
-        float f_Flow = L4D2Direct_GetFlowDistance(i);
-        if (f_Flow > f_BestFlow) {      // 与 GetLastFlowSurvivor 一致，flow 无效者自然跳过
-            f_BestFlow = f_Flow;
-            i_Best = i;
-        }
-    }
-    return i_Best;
-}
-
-// 返回地图 Flow 最低的有效存活生还者，即走在队伍最后的人。
-static int GetLastFlowSurvivor()
-{
-	int i_TrailingSurvivor = -1;
-	float f_LowestFlow = 999999.0;
-	for (int i_Survivor = 1; i_Survivor <= MaxClients; i_Survivor++)
-	{
-		if (!IsValidSurvivor(i_Survivor) || !IsPlayerAlive(i_Survivor)
-			|| L4D_IsPlayerIncapacitated(i_Survivor) || L4D_IsPlayerHangingFromLedge(i_Survivor))
-		{
-			continue;
-		}
-		float f_Flow = L4D2Direct_GetFlowDistance(i_Survivor);
-		if (f_Flow > 0.0 && f_Flow < f_LowestFlow)
-		{
-			f_LowestFlow = f_Flow;
-			i_TrailingSurvivor = i_Survivor;
-		}
-	}
-	return i_TrailingSurvivor;
-}
-
-stock int GetCurrentSpecialCount() {
-    int i_SpecialCount = 0;
-    for (int i_Client = 1; i_Client <= MaxClients; i_Client++) {
-        if (IsClientInGame(i_Client) && IsValidInfectedBot(i_Client) && IsPlayerAlive(i_Client)) {
-            i_SpecialCount++;
-        }
-    }
-    return i_SpecialCount;
-}
-
-stock int GetInGameSurvivorCount() {
-    int count = 0;
-    for (int i_Client = 1; i_Client <= MaxClients; i_Client++) {
-        if (IsClientInGame(i_Client) && IsValidSurvivor(i_Client)) {
-            count++;
-        }
-    }
-    return count;
-}
-
-stock int GetAllInfectedCount() {
-    int count = 0;
-    for (int i_Client = 1; i_Client <= MaxClients; i_Client++) {
-        if (IsClientInGame(i_Client) && IsValidInfectedBot(i_Client)) {
-            count++;
-        }
-    }
-    return count;
-}
-
-// 根据基础间隔和特感数量计算实际复活时间，最短保持 1 秒。
-float GetRespawnInterval()
-{
-    float factor = RESPAWN_DELAY_MULT + float(g_i_SiLimit - 6) * 0.1;
-    if (factor > 1.5)
-        factor = 1.5;
-
-    float f_Interval = g_f_SpawnInterval * factor;
-    return f_Interval < 1.0 ? 1.0 : f_Interval;
-}
-
-
-void OnSpawnIntervalChanged(ConVar h_Cvar, const char[] s_OldVal, const char[] s_NewVal)
-{
-    float f_OldInterval = g_f_SpawnInterval;
-    LoadConVarValues();
-    if (f_OldInterval != g_f_SpawnInterval)
-    {
-        LogMessage("[Alone] 特感复活时间变更: 基础%.2f秒 -> %.2f秒; 当前%d特, 实际复活间隔%.2f秒", f_OldInterval, g_f_SpawnInterval, g_i_SiLimit, GetRespawnInterval());
-    }
-}
-
-void OnSiLimitChanged(ConVar h_Cvar, const char[] s_OldVal, const char[] s_NewVal)
-{
-    int i_OldLimit = g_i_SiLimit;
-    g_i_SiLimit = h_Cvar_SiLimit.IntValue;
-    if (i_OldLimit != g_i_SiLimit)
-    {
-        LogMessage("[Alone] 特感数量变更: %d特 -> %d特; 当前实际复活间隔%.2f秒", i_OldLimit, g_i_SiLimit, GetRespawnInterval());
-    }
-}
-void OnSpawnMinDistChanged(ConVar h_Cvar, const char[] s_OldVal, const char[] s_NewVal) { g_f_SpawnMinDistance = h_Cvar_SpawnMinDist.FloatValue; }
-void OnPerfCvarsChanged(ConVar h_Cvar, const char[] s_OldVal, const char[] s_NewVal) { LoadConVarValues(); }
-
-void LoadConVarValues() {
-    g_f_SpawnInterval = h_Cvar_SiInterval.FloatValue;
-    g_i_SiLimit = h_Cvar_SiLimit.IntValue;
-    g_f_SpawnMinDistance = h_Cvar_SpawnMinDist.FloatValue;
-    g_i_MaxProcessPerFrame = h_Cvar_MaxProcessPerFrame.IntValue;
-    g_i_NavAreaScanPerFrame = h_Cvar_NavAreaScanPerFrame.IntValue;
-    g_i_StuckMaxCount = h_Cvar_StuckMaxCount.IntValue;
-    g_f_SpawnDistMax = h_Cvar_SpawnDistMax.FloatValue;
-}
-
-public void OnRoundStart(Event h_Event, const char[] s_Name, bool b_DontBroadcast)
-{
-    ResetPluginStatus();
-	h_Cvar_BackSpawnChance.FloatValue = GetRandomFloat(0.25, 0.5);
-    LogMessage("[Alone] 回合开始: %d特, 实际复活间隔%.2f秒 (基础%.2f秒)", g_i_SiLimit, GetRespawnInterval(), g_f_SpawnInterval);
-    CreateTimer(1.0, Timer_ResetSafeRoomState, _, TIMER_FLAG_NO_MAPCHANGE);
-}
-
-public Action Timer_ResetSafeRoomState(Handle h_Timer)
-{
-    ResetPluginStatus(true);
-    return Plugin_Stop;
-}
-
-public void OnRoundEnd(Event h_Event, const char[] s_Name, bool b_DontBroadcast)
-{
-    ResetPluginStatus();
-}
-
-public void OnPlayerDeath(Event h_Event, const char[] s_Name, bool b_DontBroadcast)
-{
-	int victim = GetClientOfUserId(GetEventInt(h_Event, "userid"));
-	int killer  = GetClientOfUserId(GetEventInt(h_Event, "attacker"));
-	if(IsValidInfectedBot(victim))
-	{
-		g_i_InfectedStuckCount[victim] = -1000;
-		int i_ZombieClass = GetEntProp(victim, Prop_Send, "m_zombieClass");
-		if (i_ZombieClass != 4)
-		{
-			CreateTimer(KICK_BOT_DELAY, Timer_KickInfectedBot, GetClientUserId(victim));
-		}
-		if(IsValidSurvivor(killer))
-		{
-			if(ReturnBlood.BoolValue)
-			{
-				int maxhp = GetEntProp(killer, Prop_Data, "m_iMaxHealth");
-				int targetHealth = GetEntProp(killer, Prop_Send, "m_iHealth");
-				targetHealth += 2;
-				if(targetHealth > maxhp)
-				{
-					targetHealth = maxhp;
-				}
-				if(!L4D_IsPlayerIncapacitated(killer))
-				{
-					SetEntProp(killer, Prop_Send, "m_iHealth", targetHealth);
-				}
-			}
-		}
-	}
-}
-
-public Action Timer_KickInfectedBot(Handle h_Timer, int i_UserId) {
-	int i_Client = GetClientOfUserId(i_UserId);
-	if (i_Client > 0 && IsClientInGame(i_Client) && !IsClientInKickQueue(i_Client) && IsFakeClient(i_Client)) {
-		g_i_InfectedStuckCount[i_Client] = -1000;
-		KickClient(i_Client);
-	}
-	return Plugin_Continue;
-}
-
-stock bool IsInfectedPinningSomeone(int i_Client) {
-    if (!IsValidInfectedBot(i_Client)) return false;
-    return GetEntPropEnt(i_Client, Prop_Send, "m_tongueVictim") > 0
-        || GetEntPropEnt(i_Client, Prop_Send, "m_jockeyVictim") > 0
-        || GetEntPropEnt(i_Client, Prop_Send, "m_pounceVictim") > 0
-        || GetEntPropEnt(i_Client, Prop_Send, "m_pummelVictim") > 0
-        || GetEntPropEnt(i_Client, Prop_Send, "m_carryVictim") > 0;
-}
-
-stock bool IsValidInfectedBot(int i_Client) {
-    if (i_Client <= 0 || i_Client > MaxClients || !IsClientInGame(i_Client) || !IsFakeClient(i_Client)) {
-        return false;
-    }
-    int i_ZombieClass = GetEntProp(i_Client, Prop_Send, "m_zombieClass");
-    return GetClientTeam(i_Client) == TEAM_INFECTED && i_ZombieClass >= 1 && i_ZombieClass <= 6;
-}
-
-stock bool IsValidClient(int i_Client, bool b_CheckReplay = false) {
-    if (i_Client <= 0 || i_Client > MaxClients || !IsClientInGame(i_Client)) return false;
-    return b_CheckReplay ? (!IsClientSourceTV(i_Client) && !IsClientReplay(i_Client)) : true;
-}
-
-stock int GetInfectedMaxLimit(int i_Class) {
-    char s_CvarName[16];
-    Format(s_CvarName, 16, "z_%s_limit", g_sz_InfectedNames[i_Class]);
-    ConVar h_Cvar = FindConVar(s_CvarName);
-    return (h_Cvar != null) ? h_Cvar.IntValue : 0;
-}
-
-stock int GetInfectedCurrentCount(int i_Class) {
-    int i_Count = 0;
-    for (int i = 1; i <= MaxClients; i++) {
-        if (IsClientConnected(i) && IsClientInGame(i) && GetClientTeam(i) == TEAM_INFECTED && GetEntProp(i, Prop_Send, "m_zombieClass") == i_Class) {
-            i_Count++;
-        }
-    }
-    return i_Count;
-}
-
-stock bool IsValidSurvivor(int i_Client) {
-    return IsValidClient(i_Client) && GetClientTeam(i_Client) == TEAM_SURVIVOR;
-}
-
-int CreateInfected(const char[] zomb) {
-    int bot = -1;
-    if (StrEqual(zomb, "smoker", false)) {
-        bot = SDKCall(hCreateSmoker, "Smoker");
-        if (IsValidClient(bot)) SetEntityModel(bot, MODEL_SMOKER);
-    } else if (StrEqual(zomb, "boomer", false)) {
-        bot = SDKCall(hCreateBoomer, "Boomer");
-        if (IsValidClient(bot)) SetEntityModel(bot, MODEL_BOOMER);
-    } else if (StrEqual(zomb, "hunter", false)) {
-        bot = SDKCall(hCreateHunter, "Hunter");
-        if (IsValidClient(bot)) SetEntityModel(bot, MODEL_HUNTER);
-    } else if (StrEqual(zomb, "spitter", false)) {
-        bot = SDKCall(hCreateSpitter, "Spitter");
-        if (IsValidClient(bot)) SetEntityModel(bot, MODEL_SPITTER);
-    } else if (StrEqual(zomb, "jockey", false)) {
-        bot = SDKCall(hCreateJockey, "Jockey");
-        if (IsValidClient(bot)) SetEntityModel(bot, MODEL_JOCKEY);
-    } else if (StrEqual(zomb, "charger", false)) {
-        bot = SDKCall(hCreateCharger, "Charger");
-        if (IsValidClient(bot)) SetEntityModel(bot, MODEL_CHARGER);
-    }
-
-    if (IsValidClient(bot)) {
-        ChangeClientTeam(bot, TEAM_INFECTED);
-        SetEntProp(bot, Prop_Send, "m_usSolidFlags", 16);
-        SetEntProp(bot, Prop_Send, "movetype", 2);
-        SetEntProp(bot, Prop_Send, "deadflag", 0);
-        SetEntProp(bot, Prop_Send, "m_lifeState", 1);
-        SetEntProp(bot, Prop_Send, "m_iObserverMode", 0);
-        SetEntProp(bot, Prop_Send, "m_iPlayerState", 0);
-        SetEntProp(bot, Prop_Send, "m_zombieState", 0);
-        DispatchSpawn(bot);
-        ActivateEntity(bot);
-    }
-    return bot;
-}
-
+// ===== Gamedata / SDKCall =====
 void GetGamedata() {
-    char filePath[PLATFORM_MAX_PATH];
-    BuildPath(Path_SM, filePath, sizeof(filePath), "gamedata/%s.txt", GAMEDATA);
-    if (FileExists(filePath)) {
-        hConf = LoadGameConfigFile(GAMEDATA);
-    }
+    char path[PLATFORM_MAX_PATH];
+    BuildPath(Path_SM, path, sizeof path, "gamedata/%s.txt", GAMEDATA);
+    if (FileExists(path)) hConf = LoadGameConfigFile(GAMEDATA);
     PrepSDKCall();
 }
 
-void LoadStringFromAdddress(Address addr, char[] buffer, int maxlength) {
+static void ReadCStr(Address addr, char[] buf, int len) {
     int i = 0;
-    while (i < maxlength) {
-        char val = LoadFromAddress(addr + view_as<Address>(i), NumberType_Int8);
-        if (val == 0) { buffer[i] = 0; break; }
-        buffer[i] = val;
+    while (i < len) {
+        char v = LoadFromAddress(addr + view_as<Address>(i), NumberType_Int8);
+        if (!v) { buf[i] = 0; break; }
+        buf[i] = v;
         i++;
     }
-    buffer[maxlength - 1] = 0;
+    buf[len - 1] = 0;
 }
 
-Handle PrepCreateBotCallFromAddress(Handle hSiFuncTrie, const char[] siName) {
-    Address addr;
+// 签名版本：NextBotCreatePlayerBot<Smoker> 等
+static Handle PrepSigCall(int z) {
+    char sig[64];
+    Format(sig, sizeof sig, "NextBotCreatePlayerBot<%s>", zBotNames[z]);
     StartPrepSDKCall(SDKCall_Static);
-    if (!GetTrieValue(hSiFuncTrie, siName, addr) || !PrepSDKCall_SetAddress(addr)) {
-        SetFailState("Unable to find NextBotCreatePlayer<%s> address in memory.", siName);
-        return null;
-    }
-    PrepSDKCall_AddParameter(SDKType_String, SDKPass_Pointer);
-    PrepSDKCall_SetReturnInfo(SDKType_CBasePlayer, SDKPass_Pointer);
-    return EndPrepSDKCall();
-}
-
-void PrepWindowsCreateBotCalls(Address jumpTableAddr) {
-    Handle hInfectedFuncs = CreateTrie();
-    for (int i = 0; i < 7; i++) {
-        Address caseBase = jumpTableAddr + view_as<Address>(i * 12);
-        Address siStringAddr = view_as<Address>(LoadFromAddress(caseBase + view_as<Address>(1), NumberType_Int32));
-        static char siName[32];
-        LoadStringFromAdddress(siStringAddr, siName, sizeof(siName));
-
-        Address funcRefAddr = caseBase + view_as<Address>(6);
-        int funcRelOffset = LoadFromAddress(funcRefAddr, NumberType_Int32);
-        Address callOffsetBase = caseBase + view_as<Address>(10);
-        Address nextBotCreatePlayerBotTAddr = callOffsetBase + view_as<Address>(funcRelOffset);
-
-        SetTrieValue(hInfectedFuncs, siName, nextBotCreatePlayerBotTAddr);
-    }
-
-    hCreateSmoker = PrepCreateBotCallFromAddress(hInfectedFuncs, "Smoker");
-    if (hCreateSmoker == null) { SetFailState("Cannot initialize %s SDKCall, address lookup failed.", NAME_CreateSmoker); return; }
-    hCreateBoomer = PrepCreateBotCallFromAddress(hInfectedFuncs, "Boomer");
-    if (hCreateBoomer == null) { SetFailState("Cannot initialize %s SDKCall, address lookup failed.", NAME_CreateBoomer); return; }
-    hCreateHunter = PrepCreateBotCallFromAddress(hInfectedFuncs, "Hunter");
-    if (hCreateHunter == null) { SetFailState("Cannot initialize %s SDKCall, address lookup failed.", NAME_CreateHunter); return; }
-    hCreateSpitter = PrepCreateBotCallFromAddress(hInfectedFuncs, "Spitter");
-    if (hCreateSpitter == null) { SetFailState("Cannot initialize %s SDKCall, address lookup failed.", NAME_CreateSpitter); return; }
-    hCreateJockey = PrepCreateBotCallFromAddress(hInfectedFuncs, "Jockey");
-    if (hCreateJockey == null) { SetFailState("Cannot initialize %s SDKCall, address lookup failed.", NAME_CreateJockey); return; }
-    hCreateCharger = PrepCreateBotCallFromAddress(hInfectedFuncs, "Charger");
-    if (hCreateCharger == null) { SetFailState("Cannot initialize %s SDKCall, address lookup failed.", NAME_CreateCharger); return; }
-    delete hInfectedFuncs;
-}
-
-void PrepL4D2CreateBotCalls() {
-    hCreateSpitter = PrepSDKCallForBot(NAME_CreateSpitter);
-    if (hCreateSpitter == null) { SetFailState("Cannot initialize %s SDKCall, signature is broken.", NAME_CreateSpitter); return; }
-    hCreateJockey = PrepSDKCallForBot(NAME_CreateJockey);
-    if (hCreateJockey == null) { SetFailState("Cannot initialize %s SDKCall, signature is broken.", NAME_CreateJockey); return; }
-    hCreateCharger = PrepSDKCallForBot(NAME_CreateCharger);
-    if (hCreateCharger == null) { SetFailState("Cannot initialize %s SDKCall, signature is broken.", NAME_CreateCharger); return; }
-}
-
-void PrepL4D1CreateBotCalls() {
-    hCreateSmoker = PrepSDKCallForBot(NAME_CreateSmoker);
-    if (hCreateSmoker == null) { SetFailState("Cannot initialize %s SDKCall, signature is broken.", NAME_CreateSmoker); return; }
-    hCreateBoomer = PrepSDKCallForBot(NAME_CreateBoomer);
-    if (hCreateBoomer == null) { SetFailState("Cannot initialize %s SDKCall, signature is broken.", NAME_CreateBoomer); return; }
-    hCreateHunter = PrepSDKCallForBot(NAME_CreateHunter);
-    if (hCreateHunter == null) { SetFailState("Cannot initialize %s SDKCall, signature is broken.", NAME_CreateHunter); return; }
-}
-
-Handle PrepSDKCallForBot(const char[] botName) {
-    StartPrepSDKCall(SDKCall_Static);
-    if (!PrepSDKCall_SetFromConf(hConf, SDKConf_Signature, botName)) {
-        SetFailState("Unable to find %s signature in gamedata file.", botName);
-        return null;
-    }
+    if (!PrepSDKCall_SetFromConf(hConf, SDKConf_Signature, sig)) SetFailState("Unable to find %s signature in gamedata file.", sig);
     PrepSDKCall_AddParameter(SDKType_String, SDKPass_Pointer);
     PrepSDKCall_SetReturnInfo(SDKType_CBasePlayer, SDKPass_Pointer);
     return EndPrepSDKCall();
 }
 
 void PrepSDKCall() {
-    if (hConf == null) { SetFailState("Unable to find %s.txt gamedata.", GAMEDATA); return; }
+    if (!hConf) SetFailState("Unable to find %s.txt gamedata.", GAMEDATA);
 
-    Address replaceWithBot = GameConfGetAddress(hConf, "NextBotCreatePlayerBot.jumptable");
-    if(replaceWithBot != Address_Null && LoadFromAddress(replaceWithBot, NumberType_Int8) == 0x68) {
-        PrepWindowsCreateBotCalls(replaceWithBot);
+    Address table = GameConfGetAddress(hConf, "NextBotCreatePlayerBot.jumptable");
+    if (table != Address_Null && LoadFromAddress(table, NumberType_Int8) == 0x68) {
+        // Windows 跳转表：名称 + 相对偏移
+        Handle funcs = CreateTrie();
+        for (int i = 0; i < 7; i++) {
+            Address base = table + view_as<Address>(i * 12);
+            Address nameAddr = view_as<Address>(LoadFromAddress(base + view_as<Address>(1), NumberType_Int32));
+            char name[32];
+            ReadCStr(nameAddr, name, sizeof name);
+            Address fn = base + view_as<Address>(10)
+                       + view_as<Address>(LoadFromAddress(base + view_as<Address>(6), NumberType_Int32));
+            SetTrieValue(funcs, name, fn);
+        }
+        for (int z = Z_SMOKER; z <= Z_CHARGER; z++) {
+            Address addr;
+            StartPrepSDKCall(SDKCall_Static);
+            if (!GetTrieValue(funcs, zBotNames[z], addr) || !PrepSDKCall_SetAddress(addr)) {
+                SetFailState("Unable to find NextBotCreatePlayerBot<%s> address in memory.", zBotNames[z]);
+            }
+            PrepSDKCall_AddParameter(SDKType_String, SDKPass_Pointer);
+            PrepSDKCall_SetReturnInfo(SDKType_CBasePlayer, SDKPass_Pointer);
+            hCreateBot[z] = EndPrepSDKCall();
+            if (!hCreateBot[z]) SetFailState("Cannot initialize NextBotCreatePlayerBot<%s> SDKCall.", zBotNames[z]);
+        }
+        delete funcs;
     } else {
-        PrepL4D2CreateBotCalls();
-        PrepL4D1CreateBotCalls();
+        for (int z = Z_SMOKER; z <= Z_CHARGER; z++) {
+            hCreateBot[z] = PrepSigCall(z);
+            if (!hCreateBot[z]) SetFailState("Cannot initialize NextBotCreatePlayerBot<%s> SDKCall.", zBotNames[z]);
+        }
     }
 
     StartPrepSDKCall(SDKCall_Entity);
-    if (!PrepSDKCall_SetFromConf(hConf, SDKConf_Signature, NAME_InfectedAttackSurvivorTeam)) {
-        SetFailState("Unable to find %s signature in gamedata file.", NAME_InfectedAttackSurvivorTeam); return;
+    if (!PrepSDKCall_SetFromConf(hConf, SDKConf_Signature, "Infected::AttackSurvivorTeam")) {
+        SetFailState("Unable to find Infected::AttackSurvivorTeam signature in gamedata file.");
     }
-    hInfectedAttackSurvivorTeam = EndPrepSDKCall();
-    if (hInfectedAttackSurvivorTeam == null) {
-        SetFailState("Cannot initialize %s SDKCall, signature is broken.", NAME_InfectedAttackSurvivorTeam); return;
+    hAttack = EndPrepSDKCall();
+    if (!hAttack) SetFailState("Cannot initialize Infected::AttackSurvivorTeam SDKCall.");
+}
+
+// ===== HUD 复活倒计时 =====
+static CountdownTimer Countdown() { return L4D2Direct_GetScavengeRoundSetupTimer(); }
+
+stock bool CountdownRunning() {
+    CountdownTimer t = Countdown();
+    return t != CTimer_Null && CTimer_HasStarted(t);
+}
+
+stock void CountdownStart(float duration) {
+    CountdownTimer t = Countdown();
+    if (t == CTimer_Null) return;
+    for (int i = 1; i <= MaxClients; i++) {
+        if (IsClientInGame(i) && !IsFakeClient(i)) ShowVGUIPanel(i, "ready_countdown", _, true);
     }
+    CTimer_Start(t, duration);
 }
 
-CountdownTimer SpawnCountdownPointer()
-{
-    return L4D2Direct_GetScavengeRoundSetupTimer();
-}
-
-stock void SpawnCountdown_Start(float flDuration)
-{
-    for (int i = 1; i <= MaxClients; i++)
-    {
-        if (IsClientInGame(i) && !IsFakeClient(i))
-        {
-            ShowVGUIPanel(i, "ready_countdown", _, true);
-        }
-    }
-    CTimer_Start(SpawnCountdownPointer(), flDuration);
-}
-
-stock bool SpawnCountdown_IsRunning()
-{
-    return CTimer_HasStarted(SpawnCountdownPointer());
-}
-
-stock void SpawnCountdown_Stop()
-{
-    CTimer_Invalidate(SpawnCountdownPointer());
-    for (int i = 1; i <= MaxClients; i++)
-    {
-        if (IsClientInGame(i) && !IsFakeClient(i))
-        {
-            ShowVGUIPanel(i, "ready_countdown", _, false);
-        }
+stock void CountdownStop() {
+    CountdownTimer t = Countdown();
+    if (t == CTimer_Null) return;
+    CTimer_Invalidate(t);
+    for (int i = 1; i <= MaxClients; i++) {
+        if (IsClientInGame(i) && !IsFakeClient(i)) ShowVGUIPanel(i, "ready_countdown", _, false);
     }
 }

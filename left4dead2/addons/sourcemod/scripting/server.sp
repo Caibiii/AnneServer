@@ -46,14 +46,10 @@ public void OnPluginStart()
 	RegConsoleCmd("sm_ammo", CommandGiveClientAmmo);
 	RegConsoleCmd("sm_join", CommandJoinSurvivors);
 	RegConsoleCmd("sm_jg", CommandJoinSurvivors);
-
 	RegAdminCmd("sm_restartmap", CommandRestartMap, ADMFLAG_ROOT, "重新加载当前地图");
 	RegAdminCmd("sm_restart", CommandRestartServer, ADMFLAG_ROOT, "重启服务器");
 	RegAdminCmd("sm_hp", CommandGiveHealth, ADMFLAG_ROOT, "恢复所有生还者状态");
 	RegAdminCmd("sm_survivor_count", CommandSetSurvivorLimit, ADMFLAG_CONFIG, "设置生还者人数上限");
-
-	AddNormalSoundHook(OnNormalSound);
-	AddAmbientSoundHook(OnAmbientSound);
 
 	HookEvent("player_team", EventPlayerTeam);
 	HookEvent("witch_killed", EventWitchKilled);
@@ -70,6 +66,9 @@ public void OnPluginStart()
 		FCVAR_NOTIFY
 	);
 	g_cvSurvivorLimit.AddChangeHook(OnSurvivorLimitChanged);
+	
+	AddNormalSoundHook(OnNormalSound);
+	AddAmbientSoundHook(OnAmbientSound);
 }
 
 public void OnMapStart()

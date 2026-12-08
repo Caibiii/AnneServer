@@ -56,8 +56,8 @@ enum { ENT_UNKNOWN = 0, ENT_PLAIN = 1, ENT_BLOCKER = 2 };
 public Plugin myinfo = {
     name = "Direct InfectedSpawn",
     author = "Caibiii",
-    description = "特感刷新控制，传送落后特感（换图崩溃加固版）",
-    version = "2026.12.07-slim",
+    description = "特感刷新控制，传送落后特感",
+    version = "2026.12.08",
     url = "https://github.com/Caibiii/AnneServer"
 };
 
