@@ -4,6 +4,7 @@
 #include <sourcemod>
 #include <sdktools>
 #include <left4dhooks>
+#include <witch_and_tankifier>
 
 #define PLUGIN_NAME		"[L4D2] HUD Server Info (No VScript)"
 #define PLUGIN_AUTHOR	"Kimi"
@@ -294,6 +295,10 @@ Action tmrUpdateHUD(Handle timer) {
 	if (!g_bEnabled)
 		return Plugin_Continue;
 
+	// 别的插件/游戏本体可能把 challenge mode 复位，HUD 会整块消失，这里兜底
+	if (!GameRules_GetProp("m_bChallengeModeActive"))
+		EnableHUD();
+
 	// figure out once per map how scripted HUD strings can be written
 	if (g_iStringMethod == METHOD_UNKNOWN) {
 		DetectStringMethod();
@@ -335,53 +340,50 @@ Action tmrUpdateHUD(Handle timer) {
 
 	if (g_bProgEnable) {
 		float maxFlow = L4D2Direct_GetMapMaxFlowDistance();
-		float flow = 0.0;
-		int client = L4D_GetHighestFlowSurvivor();
-		if (client > 0 && IsClientInGame(client))
-			flow = L4D2Direct_GetFlowDistance(client);
-		if (flow <= 0.0)
-			flow = L4D2_GetFurthestSurvivorFlow();
+		float flow = GetMaxSurvivorFlow();
 
-		if (maxFlow > 0.0)
-			// show 0% early in the round instead of hiding the line
-			len = Format(lineBuf, sizeof lineBuf, "路程: %d%%    ", flow > 0.0 ? RoundToCeil(flow / maxFlow * 100.0) : 0);
+		if (maxFlow > 0.0) {
+			// 与参考实现一致：最远幸存者 flow + versus_boss_buffer，封顶 100%
+			float pct = flow / maxFlow + g_fVsBossBuff / maxFlow;
+			if (pct < 0.0)
+				pct = 0.0;
+			if (pct > 1.0)
+				pct = 1.0;
+			len = Format(lineBuf, sizeof lineBuf, "进度: [ %d%% ]    ", RoundToNearest(pct * 100.0));
+		}
 		else
-			// nav flow unavailable (left4dhooks gamedata mismatch?) - keep the line visible
-			len = strcopy(lineBuf, sizeof lineBuf, "路程: --    ");
+			len = strcopy(lineBuf, sizeof lineBuf, "进度: [ -- ]    ");
 	}
 
-	// tank + witch: refresh the cached percentage while the engine still reports
-	// a flow for this round; once the boss has spawned the natives stop reporting
-	// it, so we keep the last value until the next round
 	if (g_bTankEnable || g_bWitchEnable) {
-		float maxFlow = L4D2Direct_GetMapMaxFlowDistance();
-		int round = GameRules_GetProp("m_bInSecondHalfOfRound");
-
-		if (g_bTankEnable && maxFlow > 0.0 && L4D2Direct_GetVSTankToSpawnThisRound(round)) {
-			float tankFlow = L4D2Direct_GetVSTankFlowPercent(round) * 100.0;
-			if (tankFlow > 0.0) {
-				// convert the versus boss buffer distance into a percentage,
-				// same adjustment the survivor team sees on the versus HUD
-				tankFlow -= g_fVsBossBuff / maxFlow * 100.0;
-				g_fTankPct = tankFlow < 0.0 ? 0.0 : tankFlow;
-			}
+		// 参考实现固定读第 0 回合的导演百分比，且不扣 versus_boss_buffer，
+		// 这样显示的就是 witch_and_tankifier 设进去的原始值
+		if (g_bTankEnable) {
+			float pct = L4D2Direct_GetVSTankFlowPercent(0) * 100.0;
+			if (pct > 0.0)
+				g_fTankPct = pct;
 		}
 
-		if (g_bWitchEnable && maxFlow > 0.0 && L4D2Direct_GetVSWitchToSpawnThisRound(round)) {
-			float witchFlow = L4D2Direct_GetVSWitchFlowPercent(round) * 100.0;
-			if (witchFlow > 0.0) {
-				witchFlow -= g_fVsBossBuff / maxFlow * 100.0;
-				g_fWitchPct = witchFlow < 0.0 ? 0.0 : witchFlow;
-			}
+		if (g_bWitchEnable) {
+			float pct = L4D2Direct_GetVSWitchFlowPercent(0) * 100.0;
+			if (pct > 0.0)
+				g_fWitchPct = pct;
 		}
 
-		if (g_bTankEnable && g_fTankPct >= 0.0)
-			len += Format(lineBuf[len], sizeof lineBuf - len, "%sTank: %d%%    ", len ? "  " : "", RoundToCeil(g_fTankPct));
+		if (g_bTankEnable) {
+			if (IsBossStatic(true))
+				len += Format(lineBuf[len], sizeof lineBuf - len, "坦克: [ 固定 ]    ");
+			else if (g_fTankPct > 0.0)
+				len += Format(lineBuf[len], sizeof lineBuf - len, "坦克: [ %d%% ]    ", RoundToNearest(g_fTankPct));
+		}
 
-		if (g_bWitchEnable && g_fWitchPct >= 0.0)
-			len += Format(lineBuf[len], sizeof lineBuf - len, "%sWitch: %d%%    ", len ? "  " : "", RoundToCeil(g_fWitchPct));
+		if (g_bWitchEnable) {
+			if (IsBossStatic(false))
+				len += Format(lineBuf[len], sizeof lineBuf - len, "女巫: [ 固定 ]    ");
+			else if (g_fWitchPct > 0.0)
+				len += Format(lineBuf[len], sizeof lineBuf - len, "女巫: [ %d%% ]    ", RoundToNearest(g_fWitchPct));
+		}
 	}
-
 	bool showProg = false;
 	if (lineBuf[0]) {
 		strcopy(g_sLineText[SLOT_PROGRESS], 128, lineBuf);
@@ -533,4 +535,48 @@ void RemoveHUD(int slot) {
 	GameRules_SetPropFloat("m_fScriptedHUDPosY", 0.0, slot, true);
 	GameRules_SetPropFloat("m_fScriptedHUDWidth", 0.0, slot, true);
 	GameRules_SetPropFloat("m_fScriptedHUDHeight", 0.0, slot, true);
+}
+
+/**
+ * 参考实现的做法：读最远幸存者所在导航区的 flow，比 GetFurthestSurvivorFlow
+ * 更贴近游戏里“到终点还剩多少”的判定；取不到时退回 left4dhooks 的实现。
+ */
+float GetMaxSurvivorFlow() {
+	float flow = 0.0;
+	float tmp;
+	float origin[3];
+	Address pNavArea;
+
+	for (int i = 1; i <= MaxClients; i++) {
+		if (!IsClientInGame(i) || GetClientTeam(i) != 2 || !IsPlayerAlive(i))
+			continue;
+
+		GetClientAbsOrigin(i, origin);
+
+		pNavArea = L4D2Direct_GetTerrorNavArea(origin);
+		if (pNavArea == Address_Null)
+			pNavArea = view_as<Address>(L4D_GetNearestNavArea(origin, 300.0, false, false, false, 2));
+
+		if (pNavArea != Address_Null) {
+			tmp = L4D2Direct_GetTerrorNavAreaFlow(pNavArea);
+			if (tmp > flow)
+				flow = tmp;
+		}
+	}
+
+	if (flow <= 0.0)
+		flow = L4D2_GetFurthestSurvivorFlow();
+
+	return flow;
+}
+
+/**
+ * 这张图是不是固定 Tank / 固定 Witch（witch_and_tankifier 的静态图标记）。
+ * 静态图上导演百分比没有意义，直接显示“固定”。
+ */
+bool IsBossStatic(bool bTank) {
+	if (!LibraryExists("witch_and_tankifier"))
+		return false;
+
+	return bTank ? IsStaticTankMap() : IsStaticWitchMap();
 }

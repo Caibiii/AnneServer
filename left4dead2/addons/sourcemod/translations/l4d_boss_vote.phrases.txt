@@ -1,0 +1,250 @@
+"Phrases"
+{
+	"Tag"
+	{
+		"en"		"{blue}<{green}BossVote{blue}>{default}"
+		"chi"		"{blue}<{green}BossVote{blue}>{default}"
+	}
+	"NotAvailable"
+	{
+		"en"		"This map does not support changing boss spawns."
+		"chi"		"这张地图不能投票更改boss位置."
+	}
+	"Available"
+	{
+		"en"		"Boss voting is only available before ready-up."
+		"chi"		"Boss位置投票只能在准备开始前."
+	}
+	"FirstRound"
+	{
+		"en"		"Boss voting is only available in the first half of the round."
+		"chi"		"Boss位置投票只能在第一回合."
+	}
+	"NotAvailableForSpec"
+	{
+		"en"		"Boss voting is not available to spectators."
+		"chi"		"Boss位置投票不开放给旁观者."
+	}
+	"CannotBeCalled"
+	{
+		"en"		"Boss vote cannot be called right now..."
+		"chi"		"Boss位置投票暂时不能使用..."
+	}
+	"Usage"
+	{
+		"en"		"Usage: !voteboss {olive}<{default}tank{olive}> <{default}witch{olive}>{default}."
+		"chi"		"用法: !voteboss {olive}<{default}tank{olive}> <{default}witch{olive}>{default}."
+	}
+	"UsageTank"
+	{
+		"en"		"Usage: !tank {olive}<{default}percent{olive}>{default} - only Tank is changed, Witch stays unchanged."
+		"chi"		"用法: !tank {olive}<{default}百分比{olive}>{default} - 只改 Tank，Witch 保持不变."
+	}
+	"UsageWitch"
+	{
+		"en"		"Usage: !witch {olive}<{default}percent{olive}>{default} - only Witch is changed, Tank stays unchanged."
+		"chi"		"用法: !witch {olive}<{default}百分比{olive}>{default} - 只改 Witch，Tank 保持不变."
+	}
+	"Usage2"
+	{
+		"en"		"Use {default}\"{blue}0{default}\" to {olive}disable{default}, \"{blue}-1{default}\" to {olive}keep unchanged{default}."
+		"chi"		"用 {default}\"{blue}0{default}\" 表示 {olive}不生成{default}, \"{blue}-1{default}\" 表示 {olive}不更改{default}."
+	}
+	"Invalid"
+	{
+		"en"		"That percentage is {olive}invalid{default}."
+		"chi"		"百分比是 {olive}无效的{default}."
+	}
+	"DisableBossesRestricted"
+	{
+		"en"		"Only admins with immunity above 90 can disable Tank or Witch."
+		"chi"		"只有免疫等级高于 90 的管理员才能禁用 Tank 或 Witch。"
+	}
+	"TankStatic"
+	{
+		"en"		"Tank spawn is static on this map, it cannot be changed."
+		"chi"		"这张地图Tank位置是固定的，所以不能进行更改."
+	}
+	"WitchStatic"
+	{
+		"en"		"Witch spawn is static on this map, it cannot be changed."
+		"chi"		"这张地图Witch位置是固定的，所以不能进行更改."
+	}
+	"TankBanned"
+	{
+		"en"		"That Tank percentage is {blue}blocked{default}."
+		"chi"		"这个Tank进度被 {blue}禁用了{default}."
+	}
+	"WitchBanned"
+	{
+		"en"		"That Witch percentage is {blue}blocked{default}."
+		"chi"		"这个Witch进度被 {blue}禁用了{default}."
+	}
+	"SetBosses"
+	{
+		"en"		"Set Tank spawn to: %s, Witch spawn to: %s?"
+		"chi"		"设置Tank进度为: %s , Witch进度为: %s?"
+	}
+	"SetTank"
+	{
+		"en"		"Set Tank spawn to: %s and disable Witch?"
+		"chi"		"设置Tank进度为: %s 并且禁用 Witch?"
+	}
+	"SetOnlyTank"
+	{
+		"en"		"Set Tank spawn to: %s?"
+		"chi"		"设置Tank进度为: %s?"
+	}
+	"SetWitch"
+	{
+		"en"		"Disable Tank and set Witch spawn to: %s?"
+		"chi"		"禁用Tank 并且设置Witch进度为: %s?"
+	}
+	"SetOnlyWitch"
+	{
+		"en"		"Set Witch spawn to: %s?"
+		"chi"		"设置Witch进度为: %s?"
+	}
+	"SetBossesDisabled"
+	{
+		"en"		"Disable both Tank and Witch spawns?"
+		"chi"		"将Tank和Witch生成都关闭?"
+	}
+	"SetTankDisabled"
+	{
+		"en"		"Disable Tank spawn?"
+		"chi"		"将Tank生成设为关闭?"
+	}
+	"SetWitchDisabled"
+	{
+		"en"		"Disable Witch spawn?"
+		"chi"		"将Witch生成设为关闭?"
+	}
+	"OnlyReadyUp"
+	{
+		"en"		"Tank spawn can only be set before ready-up."
+		"chi"		"tank生成只能再准备前设置."
+	}
+	"SettingBoss"
+	{
+		"en"		"Setting boss spawns..."
+		"chi"		"设置Boss生成..."
+	}
+	"SettingTank"
+	{
+		"en"		"Setting Tank spawn..."
+		"chi"		"设置Tank生成..."
+	}
+	"SettingWitch"
+	{
+		"en"		"Setting Witch spawn..."
+		"chi"		"设置Witch生成..."
+	}
+	"SettingBossDisabled"
+	{
+		"en"		"Disabling bosses..."
+		"chi"		"设置Boss禁用..."
+	}
+	"CommandNotAvailable"
+	{
+		"en"		"This command is not available on this map."
+		"chi"		"指令不能用于这张图."
+	}
+	"InGameOnly"
+	{
+		"en"		"This command can only be used by in-game players."
+		"chi"		"该命令只能由游戏内玩家使用。"
+	}
+	"TankSpawnStatic"
+	{
+		"en"		"Tank spawn is static on this map, it cannot be changed."
+		"chi"		"这张地图Tank位置是固定的，所以不能进行更改."
+	}
+	"PercentageInvalid"
+	{
+		"en"		"That percentage is {blue}invalid{default}."
+		"chi"		"这个进度是 {blue}无效的{default}."
+	}
+	"Percentagebanned"
+	{
+		"en"		"That percentage is {blue}blocked{default}."
+		"chi"		"这个进度被 {blue}禁用了{default}."
+	}
+	"TankSpawnAdmin"
+	{
+		"#format"	"{1:i},{2:s}"
+		"en"		"Tank spawn set to {olive}{1}%{default} by admin {blue}{2}{default}."
+		"chi"		"Tank位置被管理员 {blue}{2}{default}设置为：{olive}{1}%{default}."
+	}
+	"WitchSpawnStatic"
+	{
+		"en"		"Witch spawn is static on this map, it cannot be changed."
+		"chi"		"这张地图Witch位置是固定的，所以不能进行更改."
+	}
+	"WitchSpawnAdmin"
+	{
+		"#format"	"{1:i},{2:s}"
+		"en"		"Witch spawn set to {olive}{1}%{default} by admin {blue}{2}{default}."
+		"chi"		"Witch位置被管理员 {blue}{2}{default}设置为：{olive}{1}%{default}."
+	}
+	"AllowedTank"
+	{
+		"#format"	"{1:s}"
+		"en"		"Available Tank progress: {olive}{1}{default}."
+		"chi"		"可用的 Tank 进度: {olive}{1}{default}."
+	}
+	"AllowedWitch"
+	{
+		"#format"	"{1:s}"
+		"en"		"Available Witch progress: {olive}{1}{default}."
+		"chi"		"可用的 Witch 进度: {olive}{1}{default}."
+	}
+	"NoPercentAvailable"
+	{
+		"en"		"No progress value is available for this boss on this map."
+		"chi"		"这张图上该 Boss 没有可用的进度值."
+	}
+	"MissingDep"
+	{
+		"en"		"Server is missing the {blue}witch_and_tankifier{default} plugin, boss settings are unavailable."
+		"chi"		"服务器缺少 {blue}witch_and_tankifier{default} 插件，Boss 设置暂时不可用."
+	}
+	"MissingVotes"
+	{
+		"en"		"Server is missing the {blue}builtinvotes{default} plugin, voting is unavailable."
+		"chi"		"服务器缺少 {blue}builtinvotes{default} 插件，投票功能不可用."
+	}
+	"VoteStarted"
+	{
+		"#format"	"{1:s},{2:d}"
+		"en"		"Vote started: {1} ({2}s, type !yes to approve, !no to reject)"
+		"chi"		"投票开始：{1}（{2} 秒内输入 !yes 赞成 / !no 反对）"
+	}
+	"VoteYes"
+	{
+		"en"		"yes"
+		"chi"		"赞成"
+	}
+	"VoteNo"
+	{
+		"en"		"no"
+		"chi"		"反对"
+	}
+	"VoteUpdate"
+	{
+		"#format"	"{1:s},{2:s},{3:d},{4:d}"
+		"en"		"{1} voted {2} (yes {3} / no {4})"
+		"chi"		"{1} 投了 {2}（赞成 {3} / 反对 {4}）"
+	}
+	"AlreadyVoted"
+	{
+		"en"		"You have already voted in this vote."
+		"chi"		"你在这轮投票里已经投过了."
+	}
+	"VoteFailed"
+	{
+		"#format"	"{1:d},{2:d},{3:d}"
+		"en"		"Vote failed: yes {1}, no {2}, eligible {3}. Requirement: yes > no."
+		"chi"		"投票未通过：赞成 {1}、反对 {2}、可投票 {3}。规则是赞成必须多于反对."
+	}
+}

@@ -43,6 +43,28 @@
 	}
 	"left4dead2"
 	{
+		"Addresses"
+		{
+			// CDirectorChallengeMode::AggresiveSpecials() const
+			// 决策层：特感要不要主动压向生还者（对应 cm_AggressiveSpecials）
+			// 默认返回 false，改成恒 true 后特感不再原地等
+			"AggresiveSpecials"
+			{
+				"linux"
+				{
+					"signature"	"CDirectorChallengeMode::AggresiveSpecials"
+				}
+			}
+			// CDirectorChallengeMode::SpecialsShouldAssault() const
+			// 决策层：强攻还是蹲点埋伏（对应 SpecialInfectedAssault）
+			"SpecialsShouldAssault"
+			{
+				"linux"
+				{
+					"signature"	"CDirectorChallengeMode::SpecialsShouldAssault"
+				}
+			}
+		}
 		"Signatures"
 		{
 			"Infected::AttackSurvivorTeam"
@@ -100,6 +122,18 @@
 				"linux"	"@_Z22NextBotCreatePlayerBotI4TankEPT_PKc"
 				"windows"	"\x55\x8B\x2A\x83\x2A\x2A\xA1\x2A\x2A\x2A\x2A\x33\x2A\x89\x2A\x2A\x56\x57\x8B\x2A\x2A\x68\xF0"
 				"mac"		"@_Z22NextBotCreatePlayerBotI4TankEPT_PKc"
+			}
+
+			// 特感主动进攻补丁用：两个决策函数按导出符号解析，补丁字节写死在插件里
+			"CDirectorChallengeMode::AggresiveSpecials"
+			{
+				"library"	"server"
+				"linux"	"@_ZNK22CDirectorChallengeMode17AggresiveSpecialsEv"
+			}
+			"CDirectorChallengeMode::SpecialsShouldAssault"
+			{
+				"library"	"server"
+				"linux"	"@_ZNK22CDirectorChallengeMode21SpecialsShouldAssaultEv"
 			}
 		}
 	}
