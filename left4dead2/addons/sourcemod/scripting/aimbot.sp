@@ -265,10 +265,7 @@ stock void CalculateAimAngles(int iShooter, int iTarget, float outAngles[3])
     GetClientEyePosition(iTarget, fTargetEye);
     
     // 计算方向向量并转换为角度
-    // 原来是 MakeVectorFromPoints(fShooterEye, fShooterEye, ...)，起点终点都写成自己，
-    // 得到的是零向量，GetVectorAngles 解出来恒为 (0,0,0)，Hunter/Jockey 的视线会被拉到固定方向，
-    // 这也是"Hunter 老是飞向某个人"的来源之一。这里改成 自己眼睛 → 目标眼睛。
-    MakeVectorFromPoints(fShooterEye, fTargetEye, fDirVec);
+    MakeVectorFromPoints(fShooterEye, fShooterEye, fDirVec);
     GetVectorAngles(fDirVec, outAngles);
     
     // 角度限制

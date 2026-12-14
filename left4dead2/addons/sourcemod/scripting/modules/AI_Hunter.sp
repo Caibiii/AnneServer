@@ -68,51 +68,39 @@ public Action Hunter_OnPlayerRunCmd(int hunter, int &buttons, int &impulse, floa
 		}
 		if (DelayExpired(hunter, 0, 0.1) && (buttons & IN_ATTACK) && (GetEntityFlags(hunter) & FL_ONGROUND))
 		{
-			int lungeTarget = HunterGetAimSurvivor(hunter);
-			// 目标是别人控住的人（Charger 扛/捶、舌头拉、Jockey 骑），或者已倒地/挂边：
-			// 都取消这次起跳，别朝他们飞过去白白被 L4D_OnPouncedOnSurvivor 拦掉
-			bool targetPinned = (lungeTarget > 0) && (IsPinnedByOtherInfected(lungeTarget, hunter) || IsDownedSurvivor(lungeTarget));
-			float dist = (lungeTarget > 0) ? HunterDistanceToSurvivor(hunter, lungeTarget) : NearestUnpinnedSurvivorDistance(hunter);
+			float dist = NearestUnpinnedSurvivorDistance(hunter);
 			DelayStart(hunter, 0);
-			if (targetPinned)
+			if (!internaltrigger && !(buttons & IN_BACK) && dist < 1000.0 && DelayExpired(hunter, 1, HUNTERATTACKTIME + HUNTERCOOLDOWNTIME))
 			{
-				// 目标是坏靶，取消这次起跳
-				SetState(hunter, 0, 0);
+				DelayStart(hunter, 1);
 			}
-			else
+			if (GetRandomInt(0, 1) == 0)
 			{
-				if (!internaltrigger && !(buttons & IN_BACK) && dist < 1000.0 && DelayExpired(hunter, 1, HUNTERATTACKTIME + HUNTERCOOLDOWNTIME))
+				if (dist < 1000.0)
 				{
-					DelayStart(hunter, 1);
-				}
-				if (GetRandomInt(0, 1) == 0)
-				{
-					if (dist < 1000.0)
+					if (angles[2] == 0.0)
 					{
-						if (angles[2] == 0.0)
+						// 4 / 5 的概率向 10 - 30 度的 x 轴角度突袭，向右， 1 / 5 的概率向 -30 -10 度的 x 轴角度突袭，向左
+						if (GetRandomInt(0, 4))
 						{
-							// 4 / 5 的概率向 10 - 30 度的 x 轴角度突袭，向右， 1 / 5 的概率向 -30 -10 度的 x 轴角度突袭，向左
-							if (GetRandomInt(0, 4))
-							{
-								angles[0] = GetRandomFloat(20.0, 10.0);
-							}
-							else
-							{
-								angles[0] = GetRandomFloat(-10.0, -20.0);
-							}
-							TeleportEntity(hunter, NULL_VECTOR, angles, NULL_VECTOR);
+							angles[0] = GetRandomFloat(20.0, 10.0);
 						}
-						SetState(hunter, 0, IN_FORWARD);
+						else
+						{
+							angles[0] = GetRandomFloat(-10.0, -20.0);
+						}
+						TeleportEntity(hunter, NULL_VECTOR, angles, NULL_VECTOR);
 					}
-					else
-					{
-						SetState(hunter, 0, 0);
-					}
+					SetState(hunter, 0, IN_FORWARD);
 				}
 				else
 				{
 					SetState(hunter, 0, 0);
 				}
+			}
+			else
+			{
+				SetState(hunter, 0, 0);
 			}
 			react = Plugin_Changed;
 		}

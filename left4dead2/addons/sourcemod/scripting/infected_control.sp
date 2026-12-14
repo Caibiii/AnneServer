@@ -633,7 +633,7 @@ public void OnGameFrame() {
         float dist = PathDist(pos, closest, base);
         if (CachedFail(area, sarea, dist)) { g_iValidIdx++; processed++; continue; }
 
-        bool found = L4D2_NavAreaBuildPath(area, sarea, dist, TEAM_INFECTED, false);
+        bool found = L4D2_NavAreaBuildPath(area, sarea, dist, TEAM_INFECTED, true);
         paths++;
         if (found) hValid.PushArray(pos, 3);
         else RememberFail(area, sarea, dist);
@@ -670,13 +670,14 @@ public void DoSpawn() {
         if (!TakePos(pos)) break;   // 候选点用完
         int z = cHunter.BoolValue ? Z_HUNTER : PickClass();
         Address area = L4D_GetNearestNavArea(pos);
-
+		
         // 先做便宜且无副作用的四条射线，再进引擎终审：
         // 终审通过会给该导航区 MarkAreaCleared，被射线否掉的点不该白占这一次标记
         if (IsStuckPos(pos)) {
             if (!cHunter.BoolValue) hPool.Push(z);   // 职业退回袋子，别把名额吃掉
             continue;
         }
+		
         // 引擎终审（转场 / 区域禁刷 / 体积 / 边界 / 圆柱距离 / 可见性 / 雾化，多数已被补丁放开）
         if (!CanSpawnAt(pos, area, z)) {
             if (!cHunter.BoolValue) hPool.Push(z);
