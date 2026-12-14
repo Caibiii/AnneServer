@@ -23,6 +23,8 @@ ConVar g_hTankRockAimMinDist;
 ConVar g_hTankRockAimMaxDist;
 ConVar g_hTankRockAimAdjust;
 ConVar g_hTankRockAimLead;
+ConVar g_hTankRockAimDebug;
+ConVar g_hTankRockGravity;
 
 enum L4D2_Infected
 {
@@ -108,6 +110,21 @@ bool IsPinned(int client)
 		|| GetEntPropEnt(client, Prop_Send, "m_tongueOwner") > 0;
 }
 
+// 倒地（失去行动能力）或挂在边缘：还活着，但已经不能行动，不该继续当攻击目标
+bool IsDownedSurvivor(int client)
+{
+	if (!IsSurvivor(client) || !IsPlayerAlive(client))
+		return false;
+	if (GetEntProp(client, Prop_Send, "m_isIncapacitated"))
+		return true;
+	if (GetEntProp(client, Prop_Send, "m_isHangingFromLedge"))
+		return true;
+	return false;
+}
+
+// 只挑"还能当靶子"的生还者：活着、没被控住、没倒地、没挂边。
+// 被控的（舌头/扑/骑/扛/捶）和倒地、挂边的人一律跳过 —— 他们没法躲，
+// AI 继续把他们当最近目标就会锁着打，Tank 尤其明显（转身、挥拳、丢石都对着倒地的人）。
 int GetClosestSurvivor(float pos[3], int excludeSurvivor = -1)
 {
 	int closest = -1;
@@ -117,6 +134,8 @@ int GetClosestSurvivor(float pos[3], int excludeSurvivor = -1)
 	for (int client = 1; client <= MaxClients; client++)
 	{
 		if (client == excludeSurvivor || !IsSurvivor(client) || !IsPlayerAlive(client) || IsPinned(client))
+			continue;
+		if (IsDownedSurvivor(client))
 			continue;
 
 		GetClientAbsOrigin(client, targetPos);
@@ -211,14 +230,16 @@ bool IsValidSurvivor(int client)
 
 public void OnPluginStart() 
 {
-	g_hAssaultReminderInterval = CreateConVar( "ai_assault_reminder_interval", "1.0", "Frequency(sec) at which the 'nb_assault' command is fired to make SI attack" );
+	g_hAssaultReminderInterval = CreateConVar( "ai_assault_reminder_interval", "0.3", "Frequency(sec) at which the 'nb_assault' command is fired to make SI attack" );
 	g_hShoveControlCooldown = CreateConVar("ai_si_shove_cooldown", "1.5", "Time after a shove before a Hunter or Jockey can pin a survivor again", FCVAR_NOTIFY, true, 0.0);
 
 	g_hTankRockAim = CreateConVar("ai_tank_rock_aim", "1", "AI Tank 投石时按弹道解算瞄准生还者胸口，0=关闭", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hTankRockAimMinDist = CreateConVar("ai_tank_rock_aim_min_dist", "200.0", "出手优先选择的最小水平距离，范围内无目标时放开限制", FCVAR_NOTIFY, true, 0.0, true, 5000.0);
-	g_hTankRockAimMaxDist = CreateConVar("ai_tank_rock_aim_max_dist", "450.0", "出手优先选择的最大水平距离，范围内无目标时放开限制", FCVAR_NOTIFY, true, 0.0, true, 5000.0);
+	g_hTankRockAimMaxDist = CreateConVar("ai_tank_rock_aim_max_dist", "500.0", "出手优先选择的最大水平距离，范围内无目标时放开限制", FCVAR_NOTIFY, true, 0.0, true, 5000.0);
 	g_hTankRockAimAdjust = CreateConVar("ai_tank_rock_aim_adjust", "1", "1=出手时在可视生还者里选最近的；0=只打当前追击目标", FCVAR_NOTIFY, true, 0.0, true, 1.0);
 	g_hTankRockAimLead = CreateConVar("ai_tank_rock_aim_lead", "1", "是否按飞行时间给移动中的生还者算水平提前量", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hTankRockAimDebug = CreateConVar("ai_tank_rock_aim_debug", "0", "1=每次投石在服务端控制台打印瞄准参数（目标/距离/速度/重力/仰角），排查用", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+	g_hTankRockGravity = CreateConVar("ai_tank_rock_gravity", "0.0", "投石弹道用的重力，0=自动（sv_gravity * 石头 m_flGravity）。石头总是打短就调大，总是打过就调小", FCVAR_NOTIFY, true, 0.0, true, 5000.0);
 	
 	HookEvent("round_start", Event_RoundEnd);
 	HookEvent("player_spawn", InitialiseSpecialInfected);
@@ -257,10 +278,12 @@ public Action L4D_OnFirstSurvivorLeftSafeArea()
 {
 	InitStatus();
 	
+	
 	if(g_hTimer == INVALID_HANDLE)
 	{
 		g_hTimer = CreateTimer(g_hAssaultReminderInterval.FloatValue, Timer_ForceInfectedAssault, _, TIMER_REPEAT);
 	}
+	
 	
 }
 
@@ -379,15 +402,32 @@ public Action L4D2_OnChooseVictim(int specialInfected, int &curTarget)
 
 	switch(GetInfectedClass(specialInfected))
 	{
-		case L4D2Infected_Smoker, L4D2Infected_Hunter, L4D2Infected_Jockey:
+		case L4D2Infected_Smoker, L4D2Infected_Jockey:
 		{
+			// 当前目标已经被别的特感控住，换一个没被控的，别叠控
+			if(!IsSurvivor(curTarget) || !IsPlayerAlive(curTarget) || !IsPinned(curTarget))
+				return Plugin_Continue;
+		}
+		case L4D2Infected_Hunter:
+		{
+			// Hunter：目标被控（Charger 扛/捶、舌头拉）或已倒地/挂边都要换，
+			// 否则它会把视线一直锁在那人身上，突袭方向朝过去，落地才被拦掉
+			if(!IsSurvivor(curTarget) || !IsPlayerAlive(curTarget)
+				|| (!IsPinned(curTarget) && !IsDownedSurvivor(curTarget)))
+				return Plugin_Continue;
+		}
+		case L4D2Infected_Tank:
+		{
+			// Tank 不再把倒地 / 挂边的生还者当追击目标：
+			// 否则它会站在倒地的人旁边反复丢石，石头就"锁"到倒地生还者身上
+			if(g_hTankSkipDownedTarget == null || !g_hTankSkipDownedTarget.BoolValue)
+				return Plugin_Continue;
+			if(!IsSurvivor(curTarget) || !IsPlayerAlive(curTarget) || !IsDownedSurvivor(curTarget))
+				return Plugin_Continue;
 		}
 		default:
 			return Plugin_Continue;
 	}
-
-	if(!IsSurvivor(curTarget) || !IsPlayerAlive(curTarget) || !IsPinned(curTarget))
-		return Plugin_Continue;
 
 	float origin[3];
 	GetClientAbsOrigin(specialInfected, origin);
@@ -512,7 +552,7 @@ float NearestUnpinnedSurvivorDistance(int client)
 
 	for(int i = 1; i <= MaxClients; i++)
 	{
-		if(IsSurvivor(i) && IsPlayerAlive(i) && !IsPinned(i))
+		if(IsSurvivor(i) && IsPlayerAlive(i) && !IsPinned(i) && !IsDownedSurvivor(i))
 		{
 			GetClientAbsOrigin(i, target);
 			SubtractVectors(self, target, delta);
@@ -580,6 +620,8 @@ bool IsPinningASurvivor(int client)
 
 	投石瞄准：石头离手时用抛物线解算改写初速度，让 AI Tank 的石头飞向生还者胸口。
 	- 目标：可视、活着、没倒地、没挂边、没被控；优先 [min_dist, max_dist] 内最近的一个，没有就放开距离限制
+	- 逐级放宽：区间内可视 → 可视 → 任意距离（隔墙也算）→ 连被控的也算
+	- 倒地 / 挂边的生还者永远不当靶子：一个能打的都没有时走兜底，让石头从他们头顶飞过去
 	- 仰角：按 z_tank_throw_force 与 sv_gravity * 石头 m_flGravity 解低抛解
 	- 提前量：用解出的水平速度反推飞行时间，预测目标位置后再解一次仰角
 	调用点：modules/AI_Tank.sp 的 L4D_TankRock_OnRelease
@@ -589,6 +631,7 @@ bool IsPinningASurvivor(int client)
 #define TANK_ROCK_CHEST_HEIGHT      52.0
 #define TANK_ROCK_DEFAULT_FORCE     800.0
 #define TANK_ROCK_DEFAULT_GRAVITY   800.0
+#define TANK_ROCK_SAFE_MISS_EXTRA   600.0
 
 // 水平距离，忽略 Z 轴
 float TankRock_Distance2D(const float from[3], const float to[3])
@@ -599,16 +642,18 @@ float TankRock_Distance2D(const float from[3], const float to[3])
 	return GetVectorLength(delta);
 }
 
-// 值得打的目标：活着、没倒地、没挂边、没被控
+// 石头能砸的目标：活着、没倒地、没挂边（被控住的仍然算，本来就好打）
+bool TankRock_CanHit(int survivor)
+{
+	if (!IsSurvivor(survivor) || !IsPlayerAlive(survivor))
+		return false;
+	return !IsDownedSurvivor(survivor);
+}
+
+// 优先打的目标：活着、没倒地、没挂边、没被控
 bool TankRock_IsValidTarget(int survivor)
 {
-	if (!IsSurvivor(survivor) || !IsPlayerAlive(survivor) || IsPinned(survivor))
-		return false;
-	if (GetEntProp(survivor, Prop_Send, "m_isIncapacitated"))
-		return false;
-	if (GetEntProp(survivor, Prop_Send, "m_isHangingFromLedge"))
-		return false;
-	return true;
+	return TankRock_CanHit(survivor) && !IsPinned(survivor);
 }
 
 public bool TankRock_TraceFilter(int entity, int contentsMask, any data)
@@ -634,7 +679,9 @@ bool TankRock_IsVisible(int tank, int target)
 }
 
 // 选target：adjust=1 时在可视生还者里挑最近的，否则只检查当前追击目标
-int TankRock_SelectTarget(int tank, bool limitDistance)
+// ignoreVisibility=true 时不要求直视（兜底用，宁可隔墙丢也别丢给倒地的人）
+// allowPinned=true 时把被控住的生还者也纳入（最后一档，别白白浪费石头）
+int TankRock_SelectTarget(int tank, bool limitDistance, bool ignoreVisibility = false, bool allowPinned = false)
 {
 	float tankPos[3];
 	GetClientAbsOrigin(tank, tankPos);
@@ -649,9 +696,9 @@ int TankRock_SelectTarget(int tank, bool limitDistance)
 	{
 		if (only != -1 && survivor != only)
 			continue;
-		if (!TankRock_IsValidTarget(survivor))
+		if (allowPinned ? !TankRock_CanHit(survivor) : !TankRock_IsValidTarget(survivor))
 			continue;
-		if (!TankRock_IsVisible(tank, survivor))
+		if (!ignoreVisibility && !TankRock_IsVisible(tank, survivor))
 			continue;
 
 		float survivorPos[3];
@@ -685,18 +732,92 @@ bool TankRock_SolvePitch(const float from[3], const float to[3], float speed, fl
 	return pitch > -89.0 && pitch < 89.0;
 }
 
+// 调试日志：ai_tank_rock_aim_debug 1 时把每次出手的真实参数打到服务端控制台
+stock void RockAimDebug(const char[] fmt, any ...)
+{
+	if (g_hTankRockAimDebug == null || !g_hTankRockAimDebug.BoolValue)
+		return;
+
+	char buffer[256];
+	VFormat(buffer, sizeof(buffer), fmt, 2);
+	PrintToServer("[AI_Tank][rock] %s", buffer);
+}
+
+// 兜底：附近一个能打的站立目标都没有（只剩倒地/挂边），石头也不能砸到他们身上。
+// 做法是朝最近的那个、再往他们身后多飞一段，让石头从头顶过去、落在身后。
+Action TankRock_SafeMiss(const float launch[3], float throwSpeed, float gravity, float vecVel[3])
+{
+	int avoid = -1;
+	float avoidDist = 0.0;
+	float origin[3];
+
+	for (int survivor = 1; survivor <= MaxClients; survivor++)
+	{
+		if (!IsSurvivor(survivor) || !IsPlayerAlive(survivor))
+			continue;
+		GetClientAbsOrigin(survivor, origin);
+		float dist = TankRock_Distance2D(launch, origin);
+		if (avoid == -1 || dist < avoidDist)
+		{
+			avoid = survivor;
+			avoidDist = dist;
+		}
+	}
+
+	if (avoid == -1)
+		return Plugin_Continue;
+
+	float over[3], dir[3];
+	GetClientAbsOrigin(avoid, over);
+	over[2] += TANK_ROCK_CHEST_HEIGHT;
+
+	MakeVectorFromPoints(launch, over, dir);
+	dir[2] = 0.0;
+	if (NormalizeVector(dir, dir) <= 0.0)
+		return Plugin_Continue;
+
+	for (int axis = 0; axis < 2; axis++)
+		over[axis] += dir[axis] * TANK_ROCK_SAFE_MISS_EXTRA;
+
+	float pitch;
+	if (!TankRock_SolvePitch(launch, over, throwSpeed, gravity, pitch))
+		pitch = 45.0;
+
+	float aimAngles[3], direction[3];
+	aimAngles[0] = -pitch;
+	aimAngles[1] = RadToDeg(ArcTangent2(over[1] - launch[1], over[0] - launch[0]));
+	aimAngles[2] = 0.0;
+	GetAngleVectors(aimAngles, direction, NULL_VECTOR, NULL_VECTOR);
+	NormalizeVector(direction, direction);
+	ScaleVector(direction, throwSpeed);
+	vecVel = direction;
+
+	RockAimDebug("兜底：没有可打的站立目标，从#%d 上空飞过（距离=%.0f 仰角=%.1f）", avoid, avoidDist, pitch);
+	return Plugin_Changed;
+}
+
 // 出手回调核心：算出 vecVel 并返回 Plugin_Changed
 Action TankRock_AimOnRelease(int tank, int rock, const float vecPos[3], float vecVel[3])
 {
-	if (!g_hTankRockAim.BoolValue || !IsValidEntity(rock) || !HasEntProp(rock, Prop_Data, "m_flGravity"))
+	if (!g_hTankRockAim.BoolValue)
 		return Plugin_Continue;
+	if (!IsValidEntity(rock) || !HasEntProp(rock, Prop_Data, "m_flGravity"))
+	{
+		RockAimDebug("放弃：石头无效或缺 m_flGravity（rock=%d）", rock);
+		return Plugin_Continue;
+	}
 
-	// 优先打距离区间内的目标，没有就放开距离限制兜底
+	// 目标逐级放宽：区间内可视 → 可视 → 可见但被控住 → 隔墙也打 → 隔墙+被控
+	// 倒地 / 挂边的生还者永远不在候选里，实在没人可打就走兜底，别把石头砸到倒地的人身上
 	int aimTarget = TankRock_SelectTarget(tank, true);
 	if (aimTarget <= 0)
 		aimTarget = TankRock_SelectTarget(tank, false);
 	if (aimTarget <= 0)
-		return Plugin_Continue;
+		aimTarget = TankRock_SelectTarget(tank, false, false, true);
+	if (aimTarget <= 0)
+		aimTarget = TankRock_SelectTarget(tank, false, true);
+	if (aimTarget <= 0)
+		aimTarget = TankRock_SelectTarget(tank, false, true, true);
 
 	static ConVar throwForce, svGravity;
 	if (throwForce == null)
@@ -715,55 +836,103 @@ Action TankRock_AimOnRelease(int tank, int rock, const float vecPos[3], float ve
 			throwSpeed = TANK_ROCK_DEFAULT_FORCE;
 	}
 
+	// m_flGravity 正常是倍率（tank_rock 约 0.4），乘 sv_gravity；
+	// 万一读到的是绝对值（成百上千），直接当重力用，别乘出天文数字让解算恒无解
 	float gravityScale = GetEntPropFloat(rock, Prop_Data, "m_flGravity");
-	if (gravityScale <= 0.0)
-		gravityScale = 1.0;
-	float gravity = (svGravity == null ? TANK_ROCK_DEFAULT_GRAVITY : svGravity.FloatValue) * gravityScale;
+	float svGravityValue = (svGravity == null || svGravity.FloatValue <= 0.0) ? TANK_ROCK_DEFAULT_GRAVITY : svGravity.FloatValue;
 
-	float targetPos[3], targetVelocity[3];
-	GetClientAbsOrigin(aimTarget, targetPos);
-	targetPos[2] += TANK_ROCK_CHEST_HEIGHT;
+	float gravity;
+	if (g_hTankRockGravity != null && g_hTankRockGravity.FloatValue > 0.0)
+		gravity = g_hTankRockGravity.FloatValue;
+	else if (gravityScale <= 0.0)
+		gravity = svGravityValue;
+	else if (gravityScale <= 4.0)
+		gravity = svGravityValue * gravityScale;
+	else
+		gravity = gravityScale;
+
+	// 出手点：vecPos 按文档就是石头位置，直接信它；
+	// 只有它明显无效（零向量）时才退回石头实体自己的坐标
+	float launch[3], rockPos[3];
+	launch = vecPos;
+	GetEntPropVector(rock, Prop_Send, "m_vecOrigin", rockPos);
+	if (GetVectorLength(launch) < 1.0 && GetVectorLength(rockPos) > 1.0)
+		launch = rockPos;
+
+	// 一个能打的站立目标都没有：石头别往倒地/挂边的人身上砸，从他们头上飞过去
+	if (aimTarget <= 0)
+		return TankRock_SafeMiss(launch, throwSpeed, gravity, vecVel);
+
+	// 命中点取 origin → eye 的 72% 处（约胸口），蹲下、站台阶上都能跟着变
+	float origin[3], eye[3], targetPos[3], targetVelocity[3];
+	GetClientAbsOrigin(aimTarget, origin);
+	GetClientEyePosition(aimTarget, eye);
+	for (int axis = 0; axis < 3; axis++)
+		targetPos[axis] = origin[axis] + (eye[axis] - origin[axis]) * 0.72;
 	GetEntPropVector(aimTarget, Prop_Data, "m_vecAbsVelocity", targetVelocity);
 
 	float pitch;
-	if (!TankRock_SolvePitch(vecPos, targetPos, throwSpeed, gravity, pitch))
+	if (!TankRock_SolvePitch(launch, targetPos, throwSpeed, gravity, pitch))
 	{
-		// 水平距离几乎为 0（贴脸原地投）时弹道公式会除零，直接瞄向目标
-		if (TankRock_Distance2D(vecPos, targetPos) >= 1.0)
-			return Plugin_Continue;
+		float dx = TankRock_Distance2D(launch, targetPos);
 
-		float direct[3];
-		MakeVectorFromPoints(vecPos, targetPos, direct);
-		if (NormalizeVector(direct, direct) <= 0.0)
-			return Plugin_Continue;
-		ScaleVector(direct, throwSpeed);
-		vecVel = direct;
-		return Plugin_Changed;
+		// 贴脸（水平距离几乎为 0）时公式除零，直接瞄向目标
+		if (dx < 1.0)
+		{
+			float direct[3];
+			MakeVectorFromPoints(launch, targetPos, direct);
+			if (NormalizeVector(direct, direct) <= 0.0)
+				return Plugin_Continue;
+			ScaleVector(direct, throwSpeed);
+			vecVel = direct;
+			RockAimDebug("贴脸直瞄 dx=%.1f 速度=%.0f", dx, throwSpeed);
+			return Plugin_Changed;
+		}
+
+		// 超出射程：按 45 度甩最大距离，总强于交回默认瞄准
+		pitch = 45.0;
+		RockAimDebug("超出射程：dx=%.0f 最大约=%.0f 改按45度", dx, throwSpeed * throwSpeed / gravity);
 	}
 
 	float predicted[3];
 	predicted = targetPos;
+
 	if (g_hTankRockAimLead.BoolValue)
 	{
-		float horizontalSpeed = throwSpeed * Cosine(DegToRad(pitch));
-		float flightTime = horizontalSpeed > 1.0 ? TankRock_Distance2D(vecPos, targetPos) / horizontalSpeed : 0.0;
-		predicted[0] = targetPos[0] + targetVelocity[0] * flightTime;
-		predicted[1] = targetPos[1] + targetVelocity[1] * flightTime;
+		// 移动目标：用当前仰角反推飞行时间，预测落点后再解一次，迭代两轮足够
+		for (int iter = 0; iter < 2; iter++)
+		{
+			float horizontalSpeed = throwSpeed * Cosine(DegToRad(pitch));
+			if (horizontalSpeed <= 1.0)
+				break;
 
-		float predictedPitch;
-		if (TankRock_SolvePitch(vecPos, predicted, throwSpeed, gravity, predictedPitch))
-			pitch = predictedPitch;
-		else
-			predicted = targetPos;
+			float flightTime = TankRock_Distance2D(launch, predicted) / horizontalSpeed;
+			float trial[3];
+			trial[0] = targetPos[0] + targetVelocity[0] * flightTime;
+			trial[1] = targetPos[1] + targetVelocity[1] * flightTime;
+			trial[2] = targetPos[2];
+
+			float trialPitch;
+			if (!TankRock_SolvePitch(launch, trial, throwSpeed, gravity, trialPitch))
+				break;
+
+			pitch = trialPitch;
+			predicted = trial;
+		}
 	}
 
 	float aimAngles[3], direction[3];
 	aimAngles[0] = -pitch;
-	aimAngles[1] = RadToDeg(ArcTangent2(predicted[1] - vecPos[1], predicted[0] - vecPos[0]));
+	aimAngles[1] = RadToDeg(ArcTangent2(predicted[1] - launch[1], predicted[0] - launch[0]));
 	aimAngles[2] = 0.0;
 	GetAngleVectors(aimAngles, direction, NULL_VECTOR, NULL_VECTOR);
 	NormalizeVector(direction, direction);
 	ScaleVector(direction, throwSpeed);
 	vecVel = direction;
+
+	RockAimDebug("目标#%d 距离=%.0f 预测=%.0f 速度=%.0f 重力=%.0f(倍率=%.2f) 仰角=%.1f 偏航=%.1f vecPos与石头差=%.0f",
+		aimTarget, TankRock_Distance2D(launch, targetPos), TankRock_Distance2D(launch, predicted),
+		throwSpeed, gravity, gravityScale, pitch, aimAngles[1], GetVectorDistance(vecPos, rockPos));
+
 	return Plugin_Changed;
 }

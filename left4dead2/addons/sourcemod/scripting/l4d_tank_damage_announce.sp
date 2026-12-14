@@ -113,11 +113,19 @@ public void playerChangeTeamHandler(Event event, const char[] name, bool dontBro
 	}
 }
 
-/* 检测生还者是否吃铁 */
+/* 检测生还者是否被石头命中、是否吃铁 */
 public Action onTakeDamageHandler(int victim, int& attacker, int& inflictor, float& damage, int& damagetype)
 {
 	if (!IsValidSurvivor(victim) || !isTank(attacker)) { return Plugin_Continue; }
 	if (!IsValidEntity(inflictor) || !IsValidEdict(inflictor)) { return Plugin_Continue; }
+	/* 石头命中放在伤害结算阶段计数：砸倒（把血打到 0）的那一下不会走正常的 player_hurt，放事件里会漏 */
+	char classname[64] = {'\0'};
+	GetEdictClassname(inflictor, classname, sizeof(classname));
+	if (strcmp(classname, "tank_rock") == 0)
+	{
+		playerHurts[attacker][victim].rock++;
+		return Plugin_Continue;
+	}
 	if (!HasEntProp(inflictor, Prop_Send, "m_hasTankGlow") || GetEntProp(inflictor, Prop_Send, "m_hasTankGlow", 1) != 1) { return Plugin_Continue; }
 	/* 生还者吃到的是铁 */
 	/* 第一次未创建时钟，需要删除重新创建，后续吃到多次伤害也需要删除重新创建，因此无需判断时钟是否为 null */
@@ -158,9 +166,8 @@ public void playerHurtHandler(Event event, const char[] name, bool dontBroadcast
 	if (isTank(attacker) && IsPlayerAlive(attacker) && IsValidSurvivor(victim) && IsPlayerAlive(victim))
 	{
 		playerHurts[attacker][victim].gotDamage += damage;
-		/* 判断玩家是吃拳还是吃石 */
+		/* 判断玩家是否吃拳（石头在 onTakeDamageHandler 里计数，砸倒那一下也不会漏） */
 		if (strcmp(weapon, "tank_claw") == 0) { playerHurts[attacker][victim].punch++; }
-		else if (strcmp(weapon, "tank_rock") == 0) { playerHurts[attacker][victim].rock++; }
 	}
 	/* 玩家对 Tank 造成的伤害 */
 	else if (IsValidSurvivor(attacker) && IsPlayerAlive(attacker) && isTank(victim) && IsPlayerAlive(victim) && !IsClientIncapped(victim))

@@ -45,6 +45,13 @@ stock Handle:CvarHook(const String:name[], &val)
 public CvarChanged(Handle:cvar, const String:oldVal[], const String:newVal[])
 {
 	Refresh();
+
+	if (g_hLimit != INVALID_HANDLE && cvar == g_hLimit)
+	{
+		new limit = StringToInt(newVal);
+		ServerCommand("exec vote/AnneHappy%d.cfg", limit);
+	}
+
 	SayAll();
 }
 
@@ -58,7 +65,7 @@ stock Refresh()
 
 stock StatusText(String:buf[], maxlen)
 {
-	Format(buf, maxlen, "\x03Tank连跳\x05[\x04%s\x05] \x03回血\x05[\x04%s\x05] \x03特感\x05[\x04%d特%d秒\x05] \x03简单服\x05[\x04%s\x05]\n\x03欢迎游玩本服务器！若遇到问题可加 QQ 群提交反馈 \x04683712404",
+	Format(buf, maxlen, "\x03Tank连跳\x05[\x04%s\x05] \x03回血\x05[\x04%s\x05] \x03特感\x05[\x04%d特%d秒\x05] \x03简单服\x05[\x04%s\x05]",
 		g_iBhop > 0 ? "开启" : "关闭",
 		g_iBlood > 0 ? "开启" : "关闭",
 		g_iLimit,
@@ -73,10 +80,24 @@ stock SayAll()
 	PrintToChatAll("%s", buf);
 }
 
+stock QQText(String:buf[], maxlen)
+{
+	Format(buf, maxlen, "\x03欢迎游玩本服务器！若遇到问题可加 QQ 群提交反馈 \x04683712404");
+}
+
 stock SayTo(client)
 {
 	decl String:buf[256];
 	StatusText(buf, sizeof(buf));
+	PrintToChat(client, "%s", buf);
+}
+
+stock SayToJoin(client)
+{
+	decl String:buf[256];
+	StatusText(buf, sizeof(buf));
+	PrintToChat(client, "%s", buf);
+	QQText(buf, sizeof(buf));
 	PrintToChat(client, "%s", buf);
 }
 
@@ -109,7 +130,7 @@ public Action:Timer_KickBots(Handle:timer)
 
 public OnClientPutInServer(client)
 {
-	if (IsValid(client, false)) SayTo(client);
+	if (IsValid(client, false)) SayToJoin(client);
 }
 
 stock bool:IsInfBot(client)

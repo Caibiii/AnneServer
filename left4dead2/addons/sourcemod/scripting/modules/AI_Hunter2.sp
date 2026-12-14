@@ -75,22 +75,45 @@ public Action Hunter_OnPlayerRunCmd2(int hunter, int &buttons, int &impulse, flo
 	{
 		int iFlags = GetEntityFlags(hunter);
 		float fTargetAngles[3];
-		int iTarget = GetClientAimTarget(hunter, true);
+		int iAimTarget = GetClientAimTarget(hunter, true);
 		bool bHasSight = view_as<bool>(GetEntProp(hunter, Prop_Send, "m_hasVisibleThreats"));
-		if (iTarget > 0)
+		// 起跳方向实际由 AI 当前目标决定，所以判定也必须跟着这个目标走
+		int iLungeTarget = (iAimTarget > 0 && IsSurvivor(iAimTarget) && IsPlayerAlive(iAimTarget)) ? iAimTarget : -1;
+
+		// 准星里的人被别的特感控住（Charger 扛/捶、Smoker 拉、Jockey 骑），或者已经倒地/挂边：
+		// 这人不能再当突袭目标。否则视线每帧都锁着他，起跳方向一直朝那边，
+		// 飞过去被 L4D_OnPouncedOnSurvivor 拦掉，Hunter 就永远接不上强控。
+		bool bAimTargetBad = false;
+		if (iLungeTarget > 0 && (IsPinnedByOtherInfected(iLungeTarget, hunter) || IsDownedSurvivor(iLungeTarget)))
 		{
-			if (bHasSight)
-			{
-				HunterComputeAimAngles(hunter, iTarget, fTargetAngles, AimEye);
-				fTargetAngles[2] = 0.0;
-				TeleportEntity(hunter, NULL_VECTOR, fTargetAngles, NULL_VECTOR);
-			}
+			bAimTargetBad = true;
+			iLungeTarget = -1;
 		}
+
+		// 换到最近的、还能扑的生还者（GetClosestSurvivor 已排除被控与倒地/挂边）
+		if (iLungeTarget <= 0)
+		{
+			float selfPos[3];
+			GetClientAbsOrigin(hunter, selfPos);
+			iLungeTarget = GetClosestSurvivor(selfPos);
+		}
+
+		float fLungeDistance = (iLungeTarget > 0) ? HunterDistanceToSurvivor(hunter, iLungeTarget) : NearestUnpinnedSurvivorDistance(hunter);
+
+		// 视线跟着换过的目标走：突袭方向取自视线，转过去就不会再朝被控的人飞。
+		// 只在"视线原本锁着一个坏靶"时才强转，其它情况保持原行为
+		if (bAimTargetBad && iLungeTarget > 0 && bHasSight)
+		{
+			HunterComputeAimAngles(hunter, iLungeTarget, fTargetAngles, AimEye);
+			fTargetAngles[2] = 0.0;
+			TeleportEntity(hunter, NULL_VECTOR, fTargetAngles, NULL_VECTOR);
+		}
+
 		if ((iFlags & FL_DUCKING) && (iFlags & FL_ONGROUND))
 		{
 			if (bHasSight)
 			{
-				if (NearestUnpinnedSurvivorDistance(hunter) < g_fHunterFastPounceDistance)
+				if (iLungeTarget > 0 && fLungeDistance < g_fHunterFastPounceDistance)
 				{
 					buttons &= ~IN_ATTACK;
 					if (!g_bHasQueuedLunge[hunter])
@@ -107,6 +130,13 @@ public Action Hunter_OnPlayerRunCmd2(int hunter, int &buttons, int &impulse, flo
 						buttons |= IN_ATTACK;
 						g_bHasQueuedLunge[hunter] = false;
 					}
+				}
+				else
+				{
+					// 没有可扑的目标（只剩被控/倒地的），不排新的突袭，别原地空扑
+					buttons &= ~IN_ATTACK;
+					g_bHasQueuedLunge[hunter] = false;
+					g_bCanLunge[hunter] = false;
 				}
 			}
 		}
@@ -129,8 +159,41 @@ public Action Hunter_OnPounce(int hunter)
 {
 	float fLungeVector[3];
 	int iEntLunge = GetEntPropEnt(hunter, Prop_Send, "m_customAbility");
+	if (iEntLunge <= 0)
+		return Plugin_Continue;
+
 	GetEntPropVector(iEntLunge, Prop_Send, "m_queuedLunge", fLungeVector);
-	float fDistance = NearestUnpinnedSurvivorDistance(hunter);
+	int iTarget = HunterGetAimSurvivor(hunter);
+
+	// 最后一道闸：真正的突袭已经排上，但方向对着被控（Charger 扛/捶、舌头拉）或倒地的生还者。
+	// 不改方向就会直直飞过去被 L4D_OnPouncedOnSurvivor 拦掉，白丢一次突袭，
+	// 所以这里把出手机速度重新指向最近的、能扑的生还者。
+	if (iTarget <= 0 || IsPinnedByOtherInfected(iTarget, hunter) || IsDownedSurvivor(iTarget))
+	{
+		float selfPos[3];
+		GetClientAbsOrigin(hunter, selfPos);
+		int betterTarget = GetClosestSurvivor(selfPos);
+		if (betterTarget <= 0)
+			return Plugin_Continue;   // 全员被控/倒地，扑过去也会被拦，保持原样
+
+		float selfEye[3], targetEye[3], dir[3];
+		GetClientEyePosition(hunter, selfEye);
+		GetClientEyePosition(betterTarget, targetEye);
+		MakeVectorFromPoints(selfEye, targetEye, dir);
+
+		float speed = GetVectorLength(fLungeVector);
+		if (speed <= 1.0)
+			speed = 800.0;
+		if (NormalizeVector(dir, dir) <= 0.0)
+			return Plugin_Continue;
+
+		ScaleVector(dir, speed);
+		SetEntPropVector(iEntLunge, Prop_Send, "m_queuedLunge", dir);
+		LimitLungeVerticality(iEntLunge);
+		return Plugin_Changed;
+	}
+
+	float fDistance = (iTarget > 0) ? HunterDistanceToSurvivor(hunter, iTarget) : NearestUnpinnedSurvivorDistance(hunter);
 	if (IsHunterWatchingAttacker(hunter, g_iHunterAimOffset) && fDistance > g_fStraightPounceDistance)
 	{
 		float fPounceAngle = GaussianRNG(float(g_iPounceAngleMean), float(g_iPounceAngleStd));
@@ -231,6 +294,24 @@ bool IsAiHunter(int client)
 	{
 		return false;
 	}
+}
+
+// Hunter 当前瞄准的生还者（AI 突袭方向的实际来源），拿不到返回 -1
+int HunterGetAimSurvivor(int hunter)
+{
+	int iTarget = GetClientAimTarget(hunter, true);
+	if (iTarget > 0 && IsSurvivor(iTarget) && IsPlayerAlive(iTarget))
+		return iTarget;
+	return -1;
+}
+
+// Hunter 到指定生还者的直线距离
+float HunterDistanceToSurvivor(int hunter, int survivor)
+{
+	float fSelf[3], fTarget[3];
+	GetClientAbsOrigin(hunter, fSelf);
+	GetClientAbsOrigin(survivor, fTarget);
+	return GetVectorDistance(fSelf, fTarget);
 }
 
 bool IsHunterWatchingAttacker(int attacker, int offset)

@@ -1,130 +1,232 @@
 "Games"
 {
-	"left4dead"
-	{
-		"Signatures"
-		{
-			"Infected::AttackSurvivorTeam"
-			{
-				"library"	"server"
-				"linux"	"@_ZN8Infected18AttackSurvivorTeamEv"
-				"windows"	"\x80\xB9\x99"
-				"mac"		"@_ZN8Infected18AttackSurvivorTeamEv"
-			}
-			"NextBotCreatePlayerBot<Smoker>"
-			{
-				"library"	"server"
-				"linux"	"@_Z22NextBotCreatePlayerBotI6SmokerEPT_PKc"
-				"windows"	"\x83\x2A\x2A\x56\x57\x68\x20\xED"
-				"mac"		"@_Z22NextBotCreatePlayerBotI6SmokerEPT_PKc"
-			}
-			"NextBotCreatePlayerBot<Boomer>"
-			{
-				"library"	"server"
-				"linux"	"@_Z22NextBotCreatePlayerBotI6BoomerEPT_PKc"
-				"windows"	"\x83\x2A\x2A\x56\x57\x68\x10"
-				"mac"		"@_Z22NextBotCreatePlayerBotI6BoomerEPT_PKc"
-			}
-			"NextBotCreatePlayerBot<Hunter>"
-			{
-				"library"	"server"
-				"linux"	"@_Z22NextBotCreatePlayerBotI6HunterEPT_PKc"
-				"windows"	"\x83\x2A\x2A\x56\x57\x68\x20\x35"
-				"mac"		"@_Z22NextBotCreatePlayerBotI6HunterEPT_PKc"
-			}
-			"NextBotCreatePlayerBot<Tank>"
-			{
-				"library"	"server"
-				"linux"	"@_Z22NextBotCreatePlayerBotI4TankEPT_PKc"
-				"windows"	"\x83\x2A\x2A\x56\x57\x68\x80"
-				"mac"		"@_Z22NextBotCreatePlayerBotI4TankEPT_PKc"
-			}
-		}
-	}
 	"left4dead2"
 	{
 		"Addresses"
 		{
-			// CDirectorChallengeMode::AggresiveSpecials() const
-			// 决策层：特感要不要主动压向生还者（对应 cm_AggressiveSpecials）
-			// 默认返回 false，改成恒 true 后特感不再原地等
-			"AggresiveSpecials"
+			// ===== ZombieManager::CanZombieSpawnHere 的补丁点（偏移都从函数起点 0x00A4A3E0 算）=====
+			// 函数里所有“拒点”都汇到 +0x368（xor edi,edi），下面按执行顺序列：
+			//   +39    89 C7              mov edi,eax                    转场结果先清 0
+			//   +41    0F 85 39 03 00 00  jne 0xA4A748                  转场 → false
+			//   +52    0F 85 46 03 00 00  jne 0xA4A760                  z≠0 时去查 area+0x54 & 1
+			//   +598   28 字节整段                                       体积 hull（cmp/jne/comiss/ja）
+			//   +687   0F 84 B3 00 00 00  je 0xA4A748                   职业 == 9（ZC_NONE）→ false
+			//   +721   83 F8 07 75 42     cmp eax,7 / jne 0xA4A6F8      职业特判整块
+			//   +835   74 23              je 0xA4A748                   区域 NO_HOSTAGES(0x800) → false
+			//   +860   0F 85 EE 00 00 00  jne 0xA4A830                  区域 AVOID(0x80) 且 !TankRun → false
+			//   +1133  0F 85 F5 FE FF FF  jne 0xA4A748                  CNavArea::IsBlocked
+			//   +1155  89 C7              mov edi,eax                    僵尸边界结果先清 0
+			//   +1157  0F 85 DD FE FF FF  jne 0xA4A748                  僵尸边界 → false
+			//   +1233  0F 87 93 FE FF FF  ja 0xA4A74A                   遮挡区 + nav_obscure_range
+			//   +1489  0F 84 91 FD FF FF  je 0xA4A748                   可见路径里 area == NULL
+			//   +1648  0F 84 F2 FC FF FF  je 0xA4A748                   安全距离段扫不到生还者所在的区
+			//   +1774  0F 87 74 FC FF FF  ja 0xA4A748                   z_spawn_safety_range 距离
+			// 补丁只写字节，不挪代码；每处都先校验原字节，对不上就跳过并写错误日志。
+			"ZombieManager::CanZombieSpawnHere::TransEDI"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"39"
+				}
+			}
+			"ZombieManager::CanZombieSpawnHere::TransJmp"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"41"
+				}
+			}
+			"ZombieManager::CanZombieSpawnHere::AreaFlag54"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"52"
+				}
+			}
+			"ZombieManager::CanZombieSpawnHere::HullCheck"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"598"
+				}
+			}
+			"ZombieManager::CanZombieSpawnHere::ClassNone"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"687"
+				}
+			}
+			"ZombieManager::CanZombieSpawnHere::ClassBypass"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"721"
+				}
+			}
+			"ZombieManager::CanZombieSpawnHere::AreaAttrSafe"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"835"
+				}
+			}
+			"ZombieManager::CanZombieSpawnHere::AreaAvoid"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"860"
+				}
+			}
+			"ZombieManager::CanZombieSpawnHere::IsBlocked"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"1133"
+				}
+			}
+			"ZombieManager::CanZombieSpawnHere::BorderEDI"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"1155"
+				}
+			}
+			"ZombieManager::CanZombieSpawnHere::BorderJmp"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"1157"
+				}
+			}
+			"ZombieManager::CanZombieSpawnHere::ObscureRange"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"1233"
+				}
+			}
+			"ZombieManager::CanZombieSpawnHere::NullVis"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"1489"
+				}
+			}
+			"ZombieManager::CanZombieSpawnHere::NullScan"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"1648"
+				}
+			}
+			"ZombieManager::CanZombieSpawnHere::SafetyDist"
+			{
+				"linux"
+				{
+					"signature"	"ZombieManager::CanZombieSpawnHere"
+					"offset"	"1774"
+				}
+			}
+
+			// ZombieManager 全局对象（ZombieManager *TheZombieManager）。
+			// read 0 = 取指针变量自身的地址，插件再解一次引用当 SDKCall 的 this。
+			// this 在终审里没被读过，解析失败也不影响刷点，插件会传 0 继续调用。
+			"TheZombieManager"
+			{
+				"linux"
+				{
+					"signature"	"TheZombieManager"
+				}
+				"read"	"0"
+			}
+
+			// ===== CDirectorChallengeMode 决策层三个 const bool（各 60 字节，函数体就是读一个 cm_* 脚本值）=====
+			// 插件把它们开头改写成 “mov al,立即数; ret”（B0 xx C3）来钉死返回值，卸载时写回原字节；
+			// 每个函数首三字节都是 55 89 E5，改写前会校验。
+			"AggresiveSpecials"             // 特感主动压上去打（si_aggressive_specials）
 			{
 				"linux"
 				{
 					"signature"	"CDirectorChallengeMode::AggresiveSpecials"
 				}
 			}
-			// CDirectorChallengeMode::SpecialsShouldAssault() const
-			// 决策层：强攻还是蹲点埋伏（对应 SpecialInfectedAssault）
-			"SpecialsShouldAssault"
+			"SpecialsShouldAssault"         // 强攻还是蹲点埋伏
 			{
 				"linux"
 				{
 					"signature"	"CDirectorChallengeMode::SpecialsShouldAssault"
 				}
 			}
+			"SpecialsShouldRetreatToCover"  // 打不过就后撤找掩体（恒 false = 永不后撤）
+			{
+				"linux"
+				{
+					"signature"	"CDirectorChallengeMode::SpecialsShouldRetreatToCover"
+				}
+			}
 		}
 		"Signatures"
 		{
-			"Infected::AttackSurvivorTeam"
-			{
-				"library"	"server"
-				"linux"	"@_ZN8Infected18AttackSurvivorTeamEv"
-				"windows"	"\x56\x2A\x2A\x2A\x2A\xE1\x1C"
-				"mac"		"@_ZN8Infected18AttackSurvivorTeamEv"
-			}
+			// 建特感：Linux 走导出符号，z 只用到 Smoker..Charger
 			"NextBotCreatePlayerBot<Smoker>"
 			{
 				"library"	"server"
 				"linux"	"@_Z22NextBotCreatePlayerBotI6SmokerEPT_PKc"
-				"windows"	"\x55\x8B\x2A\x83\x2A\x2A\xA1\x2A\x2A\x2A\x2A\x33\x2A\x89\x2A\x2A\x56\x57\x8B\x2A\x2A\x68\x10"
-				"mac"		"@_Z22NextBotCreatePlayerBotI6SmokerEPT_PKc"
+				"mac"	"@_Z22NextBotCreatePlayerBotI6SmokerEPT_PKc"
 			}
 			"NextBotCreatePlayerBot<Boomer>"
 			{
 				"library"	"server"
 				"linux"	"@_Z22NextBotCreatePlayerBotI6BoomerEPT_PKc"
-				"windows"	"\x55\x8B\x2A\x83\x2A\x2A\xA1\x2A\x2A\x2A\x2A\x33\x2A\x89\x2A\x2A\x56\x57\x8B\x2A\x2A\x68\x30"
-				"mac"		"@_Z22NextBotCreatePlayerBotI6BoomerEPT_PKc"
+				"mac"	"@_Z22NextBotCreatePlayerBotI6BoomerEPT_PKc"
 			}
 			"NextBotCreatePlayerBot<Hunter>"
 			{
 				"library"	"server"
 				"linux"	"@_Z22NextBotCreatePlayerBotI6HunterEPT_PKc"
-				"windows"	"\x55\x8B\x2A\x83\x2A\x2A\xA1\x2A\x2A\x2A\x2A\x33\x2A\x89\x2A\x2A\x56\x57\x8B\x2A\x2A\x68\xD0"
-				"mac"		"@_Z22NextBotCreatePlayerBotI6HunterEPT_PKc"
+				"mac"	"@_Z22NextBotCreatePlayerBotI6HunterEPT_PKc"
 			}
 			"NextBotCreatePlayerBot<Spitter>"
 			{
 				"library"	"server"
 				"linux"	"@_Z22NextBotCreatePlayerBotI7SpitterEPT_PKc"
-				"windows"	"\x55\x8B\x2A\x83\x2A\x2A\xA1\x2A\x2A\x2A\x2A\x33\x2A\x89\x2A\x2A\x56\x57\x8B\x2A\x2A\x68\x00"
-				"mac"		"@_Z22NextBotCreatePlayerBotI7SpitterEPT_PKc"
+				"mac"	"@_Z22NextBotCreatePlayerBotI7SpitterEPT_PKc"
 			}
 			"NextBotCreatePlayerBot<Jockey>"
 			{
 				"library"	"server"
 				"linux"	"@_Z22NextBotCreatePlayerBotI6JockeyEPT_PKc"
-				"windows"	"\x55\x8B\x2A\x83\x2A\x2A\xA1\x2A\x2A\x2A\x2A\x33\x2A\x89\x2A\x2A\x56\x57\x8B\x2A\x2A\x68\x70\x90"
-				"mac"		"@_Z22NextBotCreatePlayerBotI6JockeyEPT_PKc"
+				"mac"	"@_Z22NextBotCreatePlayerBotI6JockeyEPT_PKc"
 			}
 			"NextBotCreatePlayerBot<Charger>"
 			{
 				"library"	"server"
 				"linux"	"@_Z22NextBotCreatePlayerBotI7ChargerEPT_PKc"
-				"windows"	"\x55\x8B\x2A\x83\x2A\x2A\xA1\x2A\x2A\x2A\x2A\x33\x2A\x89\x2A\x2A\x56\x57\x8B\x2A\x2A\x68\x40"
-				"mac"		"@_Z22NextBotCreatePlayerBotI7ChargerEPT_PKc"
+				"mac"	"@_Z22NextBotCreatePlayerBotI7ChargerEPT_PKc"
 			}
-			"NextBotCreatePlayerBot<Tank>"
+			"Infected::AttackSurvivorTeam"
 			{
 				"library"	"server"
-				"linux"	"@_Z22NextBotCreatePlayerBotI4TankEPT_PKc"
-				"windows"	"\x55\x8B\x2A\x83\x2A\x2A\xA1\x2A\x2A\x2A\x2A\x33\x2A\x89\x2A\x2A\x56\x57\x8B\x2A\x2A\x68\xF0"
-				"mac"		"@_Z22NextBotCreatePlayerBotI4TankEPT_PKc"
+				"linux"	"@_ZN8Infected18AttackSurvivorTeamEv"
+				"mac"	"@_ZN8Infected18AttackSurvivorTeamEv"
 			}
 
-			// 特感主动进攻补丁用：两个决策函数按导出符号解析，补丁字节写死在插件里
+			// 决策层补丁的三个符号
 			"CDirectorChallengeMode::AggresiveSpecials"
 			{
 				"library"	"server"
@@ -134,6 +236,24 @@
 			{
 				"library"	"server"
 				"linux"	"@_ZNK22CDirectorChallengeMode21SpecialsShouldAssaultEv"
+			}
+			"CDirectorChallengeMode::SpecialsShouldRetreatToCover"
+			{
+				"library"	"server"
+				"linux"	"@_ZNK22CDirectorChallengeMode28SpecialsShouldRetreatToCoverEv"
+			}
+
+			"TheZombieManager"
+			{
+				"library"	"server"
+				"linux"	"@TheZombieManager"
+			}
+			// bool ZombieManager::CanZombieSpawnHere(const Vector&, TerrorNavArea*, ZombieClassType,
+			//                                       bool, CBaseCombatCharacter*) const   @0x00A4A3E0
+			"ZombieManager::CanZombieSpawnHere"
+			{
+				"library"	"server"
+				"linux"	"@_ZNK13ZombieManager18CanZombieSpawnHereERK6VectorP13TerrorNavArea15ZombieClassTypebP20CBaseCombatCharacter"
 			}
 		}
 	}

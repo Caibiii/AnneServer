@@ -57,6 +57,19 @@
 #define CHARGE_Z_THRESHOLD                  57.0    	// charger 冲锋时, 如果与目标的高度差超过该值, 则取消冲锋
 #define PI									3.14159265
 
+// 低障碍物跳越
+#define OBSTACLE_JUMP_MIN_HEIGHT			12.0			// 低于该高度的台阶由 step-up 直接走上, 不需要跳跃
+#define OBSTACLE_JUMP_MAX_HEIGHT			50.0			// 可跳越低障碍物的最大高度 (相对脚下地面)
+#define OBSTACLE_JUMP_PROBE_DIST			76.0			// 前向障碍物探测距离
+#define OBSTACLE_JUMP_TRIGGER_DIST			40.0			// 障碍物表面小于该距离时立即起跳, 否则等待原生寻路绕行
+#define OBSTACLE_JUMP_MIN_SPEED				190.0			// 起跳时朝障碍物方向的最小水平速度
+#define OBSTACLE_JUMP_MAX_SPEED				300.0			// 起跳时朝障碍物方向的最大水平速度
+#define OBSTACLE_JUMP_COOLDOWN				0.35			// 两次跳越之间的最小间隔
+#define OBSTACLE_JUMP_STUCK_SPEED			40.0			// 水平速度低于该值认为被障碍物卡住
+#define OBSTACLE_JUMP_STUCK_TIME			0.18			// 被卡住持续该时间后放弃等待, 直接起跳
+#define OBSTACLE_JUMP_NATIVE_JUMP_SPEED		268.0			// 原生起跳的向上速度
+#define OBSTACLE_JUMP_BOOST_TIME			0.30			// 起跳后补足向上速度的时间窗口
+
 // 空中速度修正插值系数
 #define AIR_CHARGE_LINE_CORR_LERP           0.85
 #define AIR_CHARGE_LINE_CORR_LOCK_LERP      0.95
@@ -98,7 +111,8 @@ ConVar
 	g_cvEvadeMoveToRefreshInterval,	// ChargerEvade 生成的 BehaviorMoveTo 目标坐标刷新间隔
 	g_cvPathLookAheadMaxDepth,	// 向前搜索 PathSegment 的最大深度
 	g_cvEarlyChargeHealth,		// 提前冲锋的血量阈值
-	g_cvEarlyChargeDist;		// 提前冲锋的距离阈值
+	g_cvEarlyChargeDist,		// 提前冲锋的距离阈值
+	g_cvObstacleJump;			// 是否允许主动跳越低障碍物
 
 // ai_charger_2 兼容配置。旧配置继续使用原名称，内部转换为 3.0 的行为参数。
 ConVar
@@ -214,6 +228,15 @@ enum struct AiCharger {
 	float m_flPathWaitStart;			// Charger 开始等待下一次 RePath 的时间
 	float m_flLastPathInvalidateTime;	// Charger 上次 Path 人为失效时间
 
+	float m_flLastObstacleJumpTime;		// 上次低障碍物起跳时间
+	float m_flStuckStartTime;			// 被障碍物卡住的开始时间, -1 表示未卡住
+	float m_flObstacleJumpBoostZ;		// 跳越障碍时需要在起跳后补足的向上速度, 0 表示无需补足
+	float m_flObstacleJumpBoostUntil;	// 可以补足向上速度的截止时间
+	float m_vecObstacleJumpDir[3];		// 跳越障碍时的水平方向
+	float m_flObstacleJumpSpeed;		// 跳越障碍时的水平速度
+	int m_iObstacleJumpAttempts;		// 同一位置连续跳越障碍的尝试次数
+	float m_vecLastObstacleJumpPos[3];	// 上次跳越障碍时的位置
+
 	void init() {
 		this.m_iTarget = -1;
 		this.m_iBetterTarget = -1;
@@ -234,6 +257,14 @@ enum struct AiCharger {
 		ZeroVector(this.m_vecEvadeMoveToPos);
 		this.m_flPathWaitStart = -1.0;
 		this.m_flLastPathInvalidateTime = -1.0;
+		this.m_flLastObstacleJumpTime = -1.0;
+		this.m_flStuckStartTime = -1.0;
+		this.m_flObstacleJumpBoostZ = 0.0;
+		this.m_flObstacleJumpBoostUntil = 0.0;
+		this.m_flObstacleJumpSpeed = 0.0;
+		ZeroVector(this.m_vecObstacleJumpDir);
+		this.m_iObstacleJumpAttempts = 0;
+		ZeroVector(this.m_vecLastObstacleJumpPos);
 		this.m_pPathFollower = Address_Null;
 		this.m_PathSegment.init();
 		this.m_NextPathSegment.init();
@@ -636,6 +667,12 @@ stock bool isAiCharger(int client) {
 * 只修改垂直速度，保留连跳的水平移动与空中方向修正。
 **/
 stock void limitBhopJumpHeight(int client) {
+    // 低障碍物跳越期间不受连跳高度限制, 所需向上速度由跳越逻辑自行计算
+    if (GetGameTime() - g_AiChargers[client].m_flLastObstacleJumpTime < OBSTACLE_JUMP_BOOST_TIME * 2.0) {
+        g_AiChargers[client].m_bBhopHeightValid = false;
+        return;
+    }
+
     // 冲锋、控人、梯子等非连跳移动不干预，并废弃旧基准，避免之后误用
     if (isChargerCharging(client) || IsPinningSurvivor(client) ||
         GetEntityMoveType(client) != MOVETYPE_WALK) {
@@ -746,6 +783,443 @@ stock bool isNearLadder(int client, const float checkDist) {
         }
     }
     return false;
+}
+
+// =========================================================================
+// 低障碍物跳越 (Low Obstacle Vault)
+// 原生 NextBot 在面对 NavMesh 未标记为跳跃的矮墙/箱子/护栏时只会贴着走,
+// 接管条件:
+// 1. Path 的当前节点明确要求 ClimbUp 且高度在可跳范围内
+// 2. 前进方向 76 单位内存在顶面可站立、上方有头部空间、后方有落脚点的低障碍物
+// =========================================================================
+
+/**
+* 检查 Charger 当前是否具备主动起跳的条件
+*/
+stock bool canPerformObstacleJump(int client) {
+    if (!isAiCharger(client))
+        return false;
+    if (isChargerCharging(client) || IsPinningSurvivor(client))
+        return false;
+    if (GetEntityMoveType(client) != MOVETYPE_WALK)
+        return false;
+    if (!IsClientOnGround(client))
+        return false;
+    if (GetEntProp(client, Prop_Data, "m_nWaterLevel") > 1)
+        return false;
+    if (L4D_IsPlayerStaggering(client))
+        return false;
+
+    return true;
+}
+
+/**
+* 获取 Charger 当前应该前进的水平方向
+* 移动中优先使用实际速度方向, 静止时使用 Path 当前节点、下一个节点, 最后回退到目标位置
+* @return bool 是否取得有效方向
+*/
+stock bool getObstacleJumpDir(int client, int target, const float pos[3], const float vVel[3], float dir[3], float &goalZ) {
+    static PathSegment curSeg, nextSeg;
+    curSeg = g_AiChargers[client].m_PathSegment;
+    nextSeg = g_AiChargers[client].m_NextPathSegment;
+
+    // 已经在移动时, 实际速度方向最能代表 Charger 接下来要走的路线
+    if (getVectorLength2D(vVel) >= 100.0) {
+        dir = vVel;
+        dir[2] = 0.0;
+        if (NormalizeVector(dir, dir) > 0.0) {
+            goalZ = (curSeg.m_pPathSegment ? curSeg.m_vecGoalPos[2] : pos[2]);
+            return true;
+        }
+    }
+
+    static float vGoal[3];
+    static bool hasGoal;
+    hasGoal = false;
+
+    if (curSeg.m_pPathSegment && getVectorDistance2D(pos, curSeg.m_vecGoalPos) > 12.0) {
+        vGoal = curSeg.m_vecGoalPos;
+        hasGoal = true;
+    } else if (nextSeg.m_pPathSegment && getVectorDistance2D(pos, nextSeg.m_vecGoalPos) > 12.0) {
+        vGoal = nextSeg.m_vecGoalPos;
+        hasGoal = true;
+    }
+
+    if (hasGoal) {
+        MakeVectorFromPoints(pos, vGoal, dir);
+        dir[2] = 0.0;
+        if (NormalizeVector(dir, dir) > 0.0) {
+            goalZ = vGoal[2];
+            return true;
+        }
+    }
+
+    if (IsValidSurvivor(target) && IsPlayerAlive(target)) {
+        static float targetPos[3];
+        GetClientAbsOrigin(target, targetPos);
+        MakeVectorFromPoints(pos, targetPos, dir);
+        dir[2] = 0.0;
+        if (NormalizeVector(dir, dir) > 0.0) {
+            goalZ = targetPos[2];
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/**
+* 当前 Path 节点是否要求 Charger 爬升, 且高度处于可跳范围
+* @param goalZ 需要到达的节点高度
+*/
+stock bool doesPathRequireClimb(int client, const float pos[3], float &goalZ) {
+    static PathSegment curSeg;
+    curSeg = g_AiChargers[client].m_PathSegment;
+    if (!curSeg.m_pPathSegment)
+        return false;
+
+    if (curSeg.m_SegmentType != SegType_ClimbUp)
+        return false;
+
+    if (getVectorDistance2D(pos, curSeg.m_vecGoalPos) > OBSTACLE_JUMP_PROBE_DIST)
+        return false;
+
+    static float height;
+    height = curSeg.m_vecGoalPos[2] - pos[2];
+    if (height < OBSTACLE_JUMP_MIN_HEIGHT || height > OBSTACLE_JUMP_MAX_HEIGHT)
+        return false;
+
+    goalZ = curSeg.m_vecGoalPos[2];
+    return true;
+}
+
+/**
+* 检测 Charger 前进方向上的低障碍物
+* 先用膝盖高度的射线确认前方有实体障碍, 再逐层抬高射线高度探测障碍物顶部,
+* 这样既能识别箱子/矮墙这类厚障碍, 也能识别护栏/栏杆这类很薄的障碍
+* @param topZ 障碍物顶面的世界高度 (估算值)
+* @param hitDist 障碍物表面到 Charger 的水平距离
+* @return bool 是否存在可以跳越的低障碍物
+*/
+stock bool findJumpableObstacle(int client, const float pos[3], const float dir[3], float &topZ, float &hitDist) {
+    static float vStart[3], vEnd[3];
+    vStart = pos;
+    vStart[2] += 18.0;			// 膝盖高度, 更矮的台阶由 step-up 处理
+    vEnd = vStart;
+    vEnd[0] += dir[0] * OBSTACLE_JUMP_PROBE_DIST;
+    vEnd[1] += dir[1] * OBSTACLE_JUMP_PROBE_DIST;
+
+    static Handle hTrace;
+    hTrace = TR_TraceRayFilterEx(vStart, vEnd, MASK_PLAYERSOLID, RayType_EndPoint, _TraceWallFilter, client);
+    static bool hit;
+    hit = TR_DidHit(hTrace);
+
+    static float vHit[3], vNormal[3];
+    if (hit) {
+        TR_GetEndPosition(vHit, hTrace);
+        TR_GetPlaneNormal(hTrace, vNormal);
+        NormalizeVector(vNormal, vNormal);
+    }
+    delete hTrace;
+
+    if (!hit)
+        return false;
+
+    // 命中的是斜坡或水平面, 不是需要跳越的障碍物
+    if (vNormal[2] > 0.5)
+        return false;
+
+    hitDist = getVectorDistance2D(pos, vHit);
+
+    // 采样障碍物顶面: 从命中点向障碍物内部偏移, 向下投射顶面
+    static float topOffsets[3] = {4.0, 16.0, 28.0};
+    static float stackTop, vStackTopPos[3];
+    stackTop = 0.0;
+    static bool foundTop;
+    foundTop = false;
+
+    for (int i = 0; i < sizeof(topOffsets); i++) {
+        static float vSample[3], vDown[3];
+        vSample = vHit;
+        vSample[0] += dir[0] * topOffsets[i];
+        vSample[1] += dir[1] * topOffsets[i];
+        vSample[2] = pos[2] + 140.0;
+        vDown = vSample;
+        vDown[2] -= 260.0;
+
+        hTrace = TR_TraceRayFilterEx(vSample, vDown, MASK_PLAYERSOLID, RayType_EndPoint, _TraceWallFilter, client);
+        if (TR_DidHit(hTrace)) {
+            static float vTop[3], vTopNormal[3];
+            TR_GetEndPosition(vTop, hTrace);
+            TR_GetPlaneNormal(hTrace, vTopNormal);
+            NormalizeVector(vTopNormal, vTopNormal);
+            if (vTopNormal[2] >= 0.7) {
+                if (!foundTop || vTop[2] > stackTop) {
+                    stackTop = vTop[2];
+                    vStackTopPos = vTop;
+                    foundTop = true;
+                }
+            }
+        }
+        delete hTrace;
+    }
+
+    static float stackHeight;
+    stackHeight = foundTop ? stackTop - pos[2] : 0.0;
+
+    // 只比脚下高出一个 step 的台阶 (楼梯 / 路沿), 可以直接走上去, 不需要跳跃
+    if (stackHeight > 1.0 && stackHeight <= 18.0)
+        return false;
+
+    static float estTop;
+    if (stackHeight > 18.0 && stackHeight <= OBSTACLE_JUMP_MAX_HEIGHT) {
+        // 顶面采样成功, 直接使用真实顶面
+        estTop = stackTop;
+    } else if (stackHeight > OBSTACLE_JUMP_MAX_HEIGHT) {
+        return false;
+    } else {
+        // 障碍物较薄 (护栏 / 栏杆), 顶面采样没有落在障碍物上, 用分层射线估算顶面
+        static float probeHeights[5] = {18.0, 26.0, 34.0, 42.0, 50.0};
+        static float blockedTop, vLevelStart[3], vLevelEnd[3];
+        blockedTop = 18.0;
+
+        for (int i = 1; i < sizeof(probeHeights); i++) {
+            vLevelStart = pos;
+            vLevelStart[2] = pos[2] + probeHeights[i];
+            vLevelEnd = vLevelStart;
+            vLevelEnd[0] += dir[0] * OBSTACLE_JUMP_PROBE_DIST;
+            vLevelEnd[1] += dir[1] * OBSTACLE_JUMP_PROBE_DIST;
+
+            hTrace = TR_TraceRayFilterEx(vLevelStart, vLevelEnd, MASK_PLAYERSOLID, RayType_EndPoint, _TraceWallFilter, client);
+            static bool levelHit;
+            levelHit = TR_DidHit(hTrace);
+            delete hTrace;
+
+            if (!levelHit)
+                break;
+
+            blockedTop = probeHeights[i];
+        }
+
+        // 最高一层仍然被阻挡, 说明障碍物高于可跳越高度
+        if (blockedTop >= OBSTACLE_JUMP_MAX_HEIGHT - 1.0)
+            return false;
+
+        estTop = pos[2] + blockedTop + 8.0;
+        if (estTop - pos[2] > OBSTACLE_JUMP_MAX_HEIGHT)
+            estTop = pos[2] + OBSTACLE_JUMP_MAX_HEIGHT;
+    }
+
+    if (estTop - pos[2] < OBSTACLE_JUMP_MIN_HEIGHT)
+        return false;
+
+    // 障碍物上方需要足够的头部空间, 否则跳上去会卡住或者撞到低矮的横梁
+    static float vHeadStart[3], vHeadEnd[3];
+    if (stackHeight > 18.0 && foundTop) {
+        vHeadStart = vStackTopPos;
+    } else {
+        vHeadStart = vHit;
+        vHeadStart[0] += dir[0] * 2.0;
+        vHeadStart[1] += dir[1] * 2.0;
+    }
+    vHeadStart[2] = estTop + 4.0;
+    vHeadEnd = vHeadStart;
+    vHeadEnd[2] += PLAYER_HEIGHT + 8.0;
+
+    hTrace = TR_TraceHullFilterEx(vHeadStart, vHeadEnd, {-14.0, -14.0, 0.0}, {14.0, 14.0, 0.0}, MASK_PLAYERSOLID, _TraceWallFilter, client);
+    static bool headBlocked;
+    headBlocked = TR_DidHit(hTrace);
+    delete hTrace;
+    if (headBlocked)
+        return false;
+
+    // 障碍物后方需要有落脚点, 避免直接跳进深渊
+    static float vLandStart[3], vLandEnd[3], landDist, landZ;
+    landDist = hitDist + 48.0;
+    vLandStart[0] = pos[0] + dir[0] * landDist;
+    vLandStart[1] = pos[1] + dir[1] * landDist;
+    vLandStart[2] = estTop + 24.0;
+    vLandEnd = vLandStart;
+    vLandEnd[2] -= 300.0;
+
+    hTrace = TR_TraceRayFilterEx(vLandStart, vLandEnd, MASK_PLAYERSOLID, RayType_EndPoint, _TraceWallFilter, client);
+    static bool landHit;
+    landHit = TR_DidHit(hTrace);
+    landZ = 0.0;
+    if (landHit) {
+        static float vLand[3];
+        TR_GetEndPosition(vLand, hTrace);
+        landZ = vLand[2];
+    }
+    delete hTrace;
+
+    if (!landHit || landZ < pos[2] - 160.0 || landZ > estTop + 24.0)
+        return false;
+
+    topZ = estTop;
+    return true;
+}
+
+/**
+* 在接近状态中处理低障碍物: 主动起跳并接管本帧速度
+* @return Plugin_Changed 表示本帧已经完成起跳, 速度由插件接管
+*/
+stock Action handleLowObstacleJump(int client, int target, int &buttons, const float pos[3], const float vVel[3]) {
+    if (!g_cvObstacleJump.BoolValue)
+        return Plugin_Continue;
+
+    if (!canPerformObstacleJump(client))
+        return Plugin_Continue;
+
+    static float now;
+    now = GetGameTime();
+
+    // 离开上一次起跳位置较远, 说明已经越过障碍, 重置连续尝试计数
+    if (GetVectorDistance(pos, g_AiChargers[client].m_vecLastObstacleJumpPos) > 80.0)
+        g_AiChargers[client].m_iObstacleJumpAttempts = 0;
+
+    // 连续失败时逐步拉长间隔, 避免在原地反复弹跳
+    static float cooldown;
+    cooldown = OBSTACLE_JUMP_COOLDOWN + float(g_AiChargers[client].m_iObstacleJumpAttempts) * 0.25;
+    if (cooldown > 1.5)
+        cooldown = 1.5;
+
+    if (now - g_AiChargers[client].m_flLastObstacleJumpTime < cooldown)
+        return Plugin_Continue;
+
+    static float speed;
+    speed = getVectorLength2D(vVel);
+
+    // 被障碍物顶住时累计卡住时间, 用于判断是否需要放弃等待原生寻路
+    if (speed < OBSTACLE_JUMP_STUCK_SPEED) {
+        if (g_AiChargers[client].m_flStuckStartTime < 0.0)
+            g_AiChargers[client].m_flStuckStartTime = now;
+    } else {
+        g_AiChargers[client].m_flStuckStartTime = -1.0;
+    }
+
+    static float dir[3], goalZ;
+    if (!getObstacleJumpDir(client, target, pos, vVel, dir, goalZ))
+        return Plugin_Continue;
+
+    static bool pathClimb;
+    static float climbGoalZ;
+    pathClimb = doesPathRequireClimb(client, pos, climbGoalZ);
+
+    // 需要爬升时直接朝 ClimbUp 节点前进, 避免使用速度方向或下一个节点导致跳跃方向偏移
+    if (pathClimb) {
+        static PathSegment climbSeg;
+        climbSeg = g_AiChargers[client].m_PathSegment;
+        MakeVectorFromPoints(pos, climbSeg.m_vecGoalPos, dir);
+        dir[2] = 0.0;
+        if (NormalizeVector(dir, dir) <= 0.0)
+            pathClimb = false;
+    }
+
+    static float obstacleTop, obstacleDist;
+    static bool physical;
+    physical = findJumpableObstacle(client, pos, dir, obstacleTop, obstacleDist);
+
+    if (!pathClimb && !physical)
+        return Plugin_Continue;
+
+    // 直接被障碍物顶住, 或者障碍物已经很近时立即起跳; 距离较远时交给原生寻路尝试绕行
+    static bool stuck;
+    stuck = g_AiChargers[client].m_flStuckStartTime > 0.0 &&
+            now - g_AiChargers[client].m_flStuckStartTime >= OBSTACLE_JUMP_STUCK_TIME;
+
+    if (physical && !stuck && obstacleDist > OBSTACLE_JUMP_TRIGGER_DIST)
+        return Plugin_Continue;
+
+    static float jumpHeight;
+    if (pathClimb && (!physical || climbGoalZ - pos[2] > obstacleTop - pos[2])) {
+        jumpHeight = climbGoalZ - pos[2];
+    } else {
+        jumpHeight = obstacleTop - pos[2];
+    }
+
+    if (jumpHeight < OBSTACLE_JUMP_MIN_HEIGHT)
+        jumpHeight = OBSTACLE_JUMP_MIN_HEIGHT;
+    else if (jumpHeight > OBSTACLE_JUMP_MAX_HEIGHT)
+        jumpHeight = OBSTACLE_JUMP_MAX_HEIGHT;
+
+    static float jumpSpeed;
+    jumpSpeed = speed;
+    if (jumpSpeed < OBSTACLE_JUMP_MIN_SPEED)
+        jumpSpeed = OBSTACLE_JUMP_MIN_SPEED;
+    else if (jumpSpeed > OBSTACLE_JUMP_MAX_SPEED)
+        jumpSpeed = OBSTACLE_JUMP_MAX_SPEED;
+
+    static float newVel[3];
+    newVel[0] = dir[0] * jumpSpeed;
+    newVel[1] = dir[1] * jumpSpeed;
+    newVel[2] = vVel[2];
+
+    TeleportEntity(client, NULL_VECTOR, NULL_VECTOR, newVel);
+    buttons |= IN_JUMP;
+
+    // 原生起跳速度约为 268, 障碍物较高时在起跳后补足向上速度, 保证越过顶面
+    static float gravity, boostZ;
+    gravity = !cvGravity ? DEFAULT_GRAVITY : cvGravity.FloatValue;
+    boostZ = 0.0;
+    if (gravity > 0.0)
+        boostZ = SquareRoot(2.0 * gravity * (jumpHeight + 18.0));
+
+    if (boostZ < OBSTACLE_JUMP_NATIVE_JUMP_SPEED)
+        boostZ = 0.0;
+
+    g_AiChargers[client].m_flObstacleJumpBoostZ = boostZ;
+    g_AiChargers[client].m_flObstacleJumpBoostUntil = now + OBSTACLE_JUMP_BOOST_TIME;
+
+    // 记录起跳方向与速度, 起跳后补一次水平速度, 防止原生寻路把水平速度降下来
+    g_AiChargers[client].m_vecObstacleJumpDir = dir;
+    g_AiChargers[client].m_flObstacleJumpSpeed = jumpSpeed;
+
+    g_AiChargers[client].m_flLastObstacleJumpTime = now;
+    g_AiChargers[client].m_flStuckStartTime = -1.0;
+    g_AiChargers[client].m_iObstacleJumpAttempts += 1;
+    g_AiChargers[client].m_vecLastObstacleJumpPos = pos;
+
+    stockLog.debugAll("[LowObstacleJump]: Charger (%N) jumps over low obstacle, pathClimb: %d, height: %.2f, speed: %.2f, obstacleDist: %.2f, boostZ: %.2f",
+        client, pathClimb, jumpHeight, jumpSpeed, obstacleDist, boostZ);
+
+    return Plugin_Changed;
+}
+
+/**
+* 起跳后补一次速度: 补足向上速度越过较高的低障碍物, 并补一次水平速度避免被原生寻路减速
+*/
+stock void applyObstacleJumpBoost(int client) {
+    if (g_AiChargers[client].m_flObstacleJumpBoostUntil <= 0.0)
+        return;
+
+    static float now;
+    now = GetGameTime();
+    if (IsClientOnGround(client) || now > g_AiChargers[client].m_flObstacleJumpBoostUntil) {
+        g_AiChargers[client].m_flObstacleJumpBoostZ = 0.0;
+        g_AiChargers[client].m_flObstacleJumpBoostUntil = 0.0;
+        g_AiChargers[client].m_flObstacleJumpSpeed = 0.0;
+        return;
+    }
+
+    static float vel[3];
+    GetEntPropVector(client, Prop_Data, "m_vecAbsVelocity", vel);
+
+    if (vel[2] > 0.0 && vel[2] < g_AiChargers[client].m_flObstacleJumpBoostZ)
+        vel[2] = g_AiChargers[client].m_flObstacleJumpBoostZ;
+
+    if (g_AiChargers[client].m_flObstacleJumpSpeed > 0.0 &&
+        getVectorLength2D(vel) < g_AiChargers[client].m_flObstacleJumpSpeed) {
+        vel[0] = g_AiChargers[client].m_vecObstacleJumpDir[0] * g_AiChargers[client].m_flObstacleJumpSpeed;
+        vel[1] = g_AiChargers[client].m_vecObstacleJumpDir[1] * g_AiChargers[client].m_flObstacleJumpSpeed;
+    }
+
+    TeleportEntity(client, NULL_VECTOR, NULL_VECTOR, vel);
+
+    // 只补一次, 之后交给正常重力与原生寻路, 避免持续抵消重力把 Charger 抬得过高
+    g_AiChargers[client].m_flObstacleJumpBoostZ = 0.0;
+    g_AiChargers[client].m_flObstacleJumpBoostUntil = 0.0;
+    g_AiChargers[client].m_flObstacleJumpSpeed = 0.0;
 }
 
 stock int getChargeAbilityEnt(int client) {
@@ -2863,6 +3337,15 @@ stock Action StateApproach_OnUpdate(int client, int& buttons, float vel[3], floa
     setChargerAbilityCooldown(client, 1.0);
 
     // ============================================================
+    // 低障碍物跳越 (Low Obstacle Vault)
+    // 优先于连跳处理: 被矮墙/箱子/护栏顶住时, 连跳逻辑因速度过低不会触发
+    // ============================================================
+    static Action vaultRes;
+    vaultRes = handleLowObstacleJump(client, target, buttons, pos, vVel);
+    if (vaultRes != Plugin_Continue)
+        return vaultRes;
+
+    // ============================================================
     // 连跳行为 (Bhop Execution)
     // ============================================================
     static Action bhopRes;
@@ -4883,6 +5366,8 @@ public void OnPluginStart() {
 	g_cvEarlyChargeHealth = CreateConVar("ai_charger3_early_charge_health", "390", "血量低于此值时允许提前冲锋", CVAR_FLAGS, true, 0.0);
 	// 提前冲锋的距离阈值，小于此距离时允许提前冲锋
 	g_cvEarlyChargeDist = CreateConVar("ai_charger3_early_charge_dist", "200.0", "距离小于此值时允许提前冲锋", CVAR_FLAGS, true, 0.0);
+	// 是否允许 Charger 在接近状态主动跳越低障碍物 (矮墙 / 箱子 / 护栏等 NavMesh 未标记跳跃的障碍)
+	g_cvObstacleJump = CreateConVar("ai_charger3_obstacle_jump", "1", "是否允许 Charger 主动跳越低障碍物, 0=禁止, 1=允许", CVAR_FLAGS, true, 0.0, true, 1.0);
 
 	// 兼容 ai_charger_2 的配置。先查找旧 Cvar，支持同一局内从旧版本切换到新版本。
 	g_cvLegacyBhop = getOrCreateLegacyConVar("ai_ChargerBhop", "1", "是否开启 Charger 连跳", true, 0.0, true, 1.0);
@@ -4994,6 +5479,9 @@ public Action OnPlayerRunCmd(int client, int& buttons, int& impulse, float vel[3
 
 	// 每帧限制异常上升，靠近生还者时也不会因连跳速度叠加而飞上天
 	limitBhopJumpHeight(client);
+
+	// 跳越低障碍物后补足向上速度, 保证足够高度越过障碍物顶面
+	applyObstacleJumpBoost(client);
 
 	// BehaviorMoveTo 无法被 actions.ext 捕获, 因此从始终执行的 RunCmd 维护 BOT_CMD_MOVE 的目标坐标
 	maintainEvadeMoveCommand(client);
