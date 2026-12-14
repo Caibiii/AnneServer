@@ -95,7 +95,7 @@ static Handle hCanSpawn;                // ZombieManager::CanZombieSpawnHere
 // ---- cvar 句柄 ----
 ConVar cLimit, cInterval, cMinDist, cAlone, cHunter, cBlood, cHud;
 ConVar cProc, cScan, cPath, cStuck, cDistMax, cWeak, cPressure, cCritical, cRecover, cRecoverDelay,
-       cUseRay, cRayHalf, cRayTop, cRayLow, cEngineCheck, cStopDirector, cAggr, cHurry, cGapDist;
+       cUseRay, cRayHalf, cRayTop, cRayLow, cEngineCheck, cStopDirector, cAggr, cRetreat, cHurry, cGapDist;
 static ConVar cDirNoSpecials;           // 引擎的 director_no_specials（可能不存在）
 
 // ---- 导航区与候选池 ----
@@ -165,7 +165,8 @@ static int g_iEntType[MAX_ENTITY_INDEX];
 
 // ============================================================================
 //  内存补丁：地址 / 原始字节 / 状态
-//  全部补丁常驻（没有开关），卸载或换图时写回原字节。
+//  刷点相关补丁全部常驻（没有开关）；只有 si_aggressive_specials / si_no_retreat
+//  两个决策补丁带开关，关掉写回原字节。卸载或换图时统一写回原字节。
 // ============================================================================
 
 // 体积 hull：CanZombieSpawnHere 里 28 字节整段抹成 nop
@@ -203,6 +204,11 @@ static Address g_aAggrAddr;
 static int  g_iAggrOrig[3];
 static bool g_bAggrReady, g_bAggrOn;
 
+// 特感撤退（CDirectorChallengeMode::SpecialsShouldRetreatToCover）：有开关，关掉要能原样还原
+static Address g_aRetreatAddr;
+static int  g_iRetreatOrig[3];
+static bool g_bRetreatReady, g_bRetreatOn;
+
 // 引擎导演刷特抑制：director_no_specials 的原值（-1 表示还没采集）
 static int g_iDirNoSpecialsOrig = -1;
 
@@ -234,6 +240,7 @@ public void OnMapEnd() {
     BlockBypassOff();
     SafeBypassOff();
     if (g_bAggrReady && g_bAggrOn) ApplyAggr(false);
+    if (g_bRetreatReady && g_bRetreatOn) ApplyRetreat(false);
     VisionBypassOff();
     AreaBypassOff();
     ResetAll();
@@ -262,6 +269,7 @@ static void ApplyMemoryPatches() {
         LogMessage("[InfectedControl] 引擎安全距离已放开（z_spawn_safety_range 那条 ja 已 nop）");
     }
     if (g_bAggrReady) ApplyAggr(cAggr.BoolValue);
+    if (g_bRetreatReady) ApplyRetreat(cRetreat.BoolValue);
     if (g_bVisReady && !g_bVisOff) {
         VisionBypassOn();
         LogMessage("[InfectedControl] 遮挡区拒点已放开（nav_obscure_range 那条 ja 已 nop）");
@@ -292,6 +300,7 @@ public void OnPluginEnd() {
     BlockBypassOff();
     SafeBypassOff();
     if (g_bAggrReady && g_bAggrOn) ApplyAggr(false);
+    if (g_bRetreatReady && g_bRetreatOn) ApplyRetreat(false);
     VisionBypassOff();
     AreaBypassOff();
     if (cDirNoSpecials != null && g_iDirNoSpecialsOrig >= 0 && cDirNoSpecials.IntValue != g_iDirNoSpecialsOrig) {
@@ -387,6 +396,7 @@ static void RegisterConVars() {
     cStopDirector = CreateConVar("spawn_stop_director_specials", "1", "关掉引擎导演自己那套刷特：1 = 运行期间把 director_no_specials 置 1", CVAR_FLAG, true, 0.0, true, 1.0);
     cAggr = CreateConVar("si_aggressive_specials", "0", "特感侵略性：1 = AggresiveSpecials 函数体改成恒 true；0 = 还原引擎原函数", CVAR_FLAG, true, 0.0, true, 1.0);
     cHurry = CreateConVar("si_should_hurry", "1", "特感不磨蹭：1 = cm_ShouldHurry 恒返回 1；0 = 交回引擎原值", CVAR_FLAG, true, 0.0, true, 1.0);
+    cRetreat = CreateConVar("si_no_retreat", "0", "禁止特感撤退：1 = SpecialsShouldRetreatToCover 恒 false（打不过也不后撤躲掩体）；0 = 还原引擎原函数", CVAR_FLAG, true, 0.0, true, 1.0);
 
     // 改了就重读配置 / 重新落位补丁
     cInterval.AddChangeHook(OnIntervalChanged);
@@ -400,6 +410,7 @@ static void RegisterConVars() {
     cUseRay.AddChangeHook(OnPerfChanged); cRayHalf.AddChangeHook(OnPerfChanged);
     cRayTop.AddChangeHook(OnPerfChanged); cRayLow.AddChangeHook(OnPerfChanged);
     cAggr.AddChangeHook(OnPatchCvarChanged);
+    cRetreat.AddChangeHook(OnPatchCvarChanged);
     cStopDirector.AddChangeHook(OnPatchCvarChanged);
 
     cDirNoSpecials = FindConVar("director_no_specials");
@@ -448,9 +459,10 @@ static void LoadCvars() {
     g_fRayHalf = cRayHalf.FloatValue; g_fRayTop = cRayTop.FloatValue; g_fRayLow = cRayLow.FloatValue;
 }
 
-// 两个脚本值开关，跟着 cvar 走（内存补丁失败时也能生效）：
-//   si_should_hurry      → cm_ShouldHurry 恒 1
+// 三个脚本值开关，跟着 cvar 走（内存补丁失败时也能生效）：
+//   si_should_hurry        → cm_ShouldHurry 恒 1
 //   si_aggressive_specials → cm_AggressiveSpecials 恒 1
+//   si_no_retreat          → cm_SpecialsRetreatToCover 恒 0
 public Action L4D_OnGetScriptValueInt(const char[] s_Key, int &i_RetVal) {
     if (cHurry != null && cHurry.BoolValue && strcmp(s_Key, "cm_ShouldHurry", false) == 0 && i_RetVal != 1) {
         i_RetVal = 1;
@@ -458,6 +470,10 @@ public Action L4D_OnGetScriptValueInt(const char[] s_Key, int &i_RetVal) {
     }
     if (cAggr != null && cAggr.BoolValue && strcmp(s_Key, "cm_AggressiveSpecials", false) == 0 && i_RetVal != 1) {
         i_RetVal = 1;
+        return Plugin_Handled;
+    }
+    if (cRetreat != null && cRetreat.BoolValue && strcmp(s_Key, "cm_SpecialsRetreatToCover", false) == 0 && i_RetVal != 0) {
+        i_RetVal = 0;
         return Plugin_Handled;
     }
     return Plugin_Continue;
@@ -670,14 +686,13 @@ public void DoSpawn() {
         if (!TakePos(pos)) break;   // 候选点用完
         int z = cHunter.BoolValue ? Z_HUNTER : PickClass();
         Address area = L4D_GetNearestNavArea(pos);
-		
+
         // 先做便宜且无副作用的四条射线，再进引擎终审：
         // 终审通过会给该导航区 MarkAreaCleared，被射线否掉的点不该白占这一次标记
         if (IsStuckPos(pos)) {
             if (!cHunter.BoolValue) hPool.Push(z);   // 职业退回袋子，别把名额吃掉
             continue;
         }
-		
         // 引擎终审（转场 / 区域禁刷 / 体积 / 边界 / 圆柱距离 / 可见性 / 雾化，多数已被补丁放开）
         if (!CanSpawnAt(pos, area, z)) {
             if (!cHunter.BoolValue) hPool.Push(z);
@@ -1414,13 +1429,14 @@ static void AreaBypassOff() {
 }
 
 // ============================================================================
-//  内存补丁之六：特感决策（SpecialsShouldAssault / SpecialsShouldRetreatToCover）
-//  这两个 const bool 函数体就是读一个 cm_* 脚本值再返回，
+//  内存补丁之六：特感决策（SpecialsShouldAssault）
+//  const bool 函数体就是读一个 cm_* 脚本值再返回，
 //  把开头 3 字节改成 “mov al,立即数; ret”(B0 xx C3) 就等于钉死返回值。
+//  这一条常驻、没有开关；撤退（SpecialsShouldRetreatToCover）单独做成
+//  si_no_retreat 开关，见“内存补丁之八”。
 // ============================================================================
 static void PatchSpecialDecision() {
     PatchBool("SpecialsShouldAssault", true);           // 主动压上去打，而不是蹲点埋伏
-    PatchBool("SpecialsShouldRetreatToCover", false);   // 打不过也不后撤躲掩体
 }
 
 static void PatchBool(const char[] name, bool value) {
@@ -1483,6 +1499,54 @@ static void ApplyAggr(bool on) {
         for (int i = 0; i < 3; i++) StoreToAddress(g_aAggrAddr + view_as<Address>(i), g_iAggrOrig[i], NumberType_Int8);
         g_bAggrOn = false;
         LogMessage("[InfectedControl] 特感侵略性已还原成引擎原函数");
+    }
+}
+
+// ============================================================================
+//  内存补丁之八：不允许特感撤退（SpecialsShouldRetreatToCover），有开关
+//  形状和 AggresiveSpecials 一样：首三字节 55 89 E5（push ebp; mov ebp,esp），
+//  改成 B0 00 C3 即恒返回 false —— 打不过也不后撤躲掩体。
+//  开关 si_no_retreat：1 = 落位补丁；0 = 写回原字节，交回引擎原函数。
+// ============================================================================
+static void InitRetreatPatch() {
+    g_bRetreatReady = false; g_bRetreatOn = false;
+    g_aRetreatAddr = GameConfGetAddress(hConf, "SpecialsShouldRetreatToCover");
+    if (g_aRetreatAddr == Address_Null) {
+        LogError("[InfectedControl] 未解析到 SpecialsShouldRetreatToCover 地址，撤退开关不可用");
+        return;
+    }
+    for (int i = 0; i < 3; i++) g_iRetreatOrig[i] = LoadFromAddress(g_aRetreatAddr + view_as<Address>(i), NumberType_Int8) & 0xFF;
+    if (g_iRetreatOrig[0] != 0x55 || g_iRetreatOrig[1] != 0x89 || g_iRetreatOrig[2] != 0xE5) {
+        // 旧版插件是无开关常驻补丁，服务器上留下的可能已经是 B0 00 C3：
+        // 原始字节按函数序言补回去，顺手先写回干净状态，之后由 ApplyMemoryPatches
+        // 按 si_no_retreat 重新落位（避免把上一版留下的立即数当成现状）
+        if (g_iRetreatOrig[0] == 0xB0 && g_iRetreatOrig[2] == 0xC3) {
+            g_iRetreatOrig[0] = 0x55; g_iRetreatOrig[1] = 0x89; g_iRetreatOrig[2] = 0xE5;
+            for (int i = 0; i < 3; i++) StoreToAddress(g_aRetreatAddr + view_as<Address>(i), g_iRetreatOrig[i], NumberType_Int8);
+        } else {
+            LogError("[InfectedControl] SpecialsShouldRetreatToCover 函数首字节为 %02X %02X %02X（应为 55 89 E5），放弃撤退补丁",
+                     g_iRetreatOrig[0], g_iRetreatOrig[1], g_iRetreatOrig[2]);
+            return;
+        }
+    }
+    g_bRetreatReady = true;
+    LogMessage("[InfectedControl] SpecialsShouldRetreatToCover 补丁点已就绪（si_no_retreat 控制）");
+}
+
+static void ApplyRetreat(bool on) {
+    if (!g_bRetreatReady) return;
+    if (on) {
+        if (g_bRetreatOn) return;
+        StoreToAddress(g_aRetreatAddr, 0xB0, NumberType_Int8);
+        StoreToAddress(g_aRetreatAddr + view_as<Address>(1), 0x00, NumberType_Int8);
+        StoreToAddress(g_aRetreatAddr + view_as<Address>(2), 0xC3, NumberType_Int8);
+        g_bRetreatOn = true;
+        LogMessage("[InfectedControl] 特感撤退已禁止（SpecialsShouldRetreatToCover 恒 false）");
+    } else {
+        if (!g_bRetreatOn) return;
+        for (int i = 0; i < 3; i++) StoreToAddress(g_aRetreatAddr + view_as<Address>(i), g_iRetreatOrig[i], NumberType_Int8);
+        g_bRetreatOn = false;
+        LogMessage("[InfectedControl] 特感撤退已还原成引擎原函数");
     }
 }
 
@@ -1693,6 +1757,7 @@ static void PrepSDKCall() {
 
     PatchSpecialDecision();
     InitAggrPatch();
+    InitRetreatPatch();
     InitHullBypass();
     InitBlockBypass();
     InitSafeBypass();
