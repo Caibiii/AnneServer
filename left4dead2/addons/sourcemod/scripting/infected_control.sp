@@ -1,378 +1,208 @@
 #pragma semicolon 1
 #pragma tabsize 0
 #pragma newdecls required
+
 #include <sourcemod>
 #include <sdktools>
 #include <sdkhooks>
 #include <left4dhooks>
-#undef REQUIRE_PLUGIN
+
+// ============================================================================
+//  特感刷新控制器（Linux 专用服）
+//
+//  核心职责是接管特感刷新：
+//    由插件自己决定“什么时候、在哪儿、刷几只特感”；
+//    刷点终审调用引擎 CDirectorTacticalServices::IsVisibleToTeam（生还者可见即拒点），
+//    刷点位置由本插件的距离 / 空间（两条体对角线）规则决定。
+//  附带：特感每帧主动攻击、特感激进查询覆盖、巡检拆门与卡死补位、HUD 复活倒计时、杀特回血 2HP。
+//
+//  一次“波次”的完整流水线：
+//    StartWave       算名额（上限 − 场上存活）、重建职业池
+//    ScanAreas       分帧遍历全图导航区，把生还者附近的区域收进 hNear
+//    BeginFilter     清空候选、游标归零，进入逐帧筛点
+//    OnGameFrame     每帧处理若干个候选点：太近/被看见/目标倒地丢掉，合格就建路径（高处点位额外补偿预算），通得进 hValid
+//    DoSpawn         从 hValid 按同波间距 / 高度 / 近期点位加权抽点：
+//                    引擎终审 → 两条体对角线空间判定 → 建人传送
+//    ExpandAndRetry  名额没发完就把搜索半径 +100 再来一轮；到顶则名额不动、半径回 DIST_DEFAULT，
+//                    立即整轮重扫（本波寻路失败缓存仍有效，已确认走不通的区对会直接跳过）
+//
+//  节奏由 Timer_Tick（0.5 秒一次）推进：名额发完或满员清零 → 起复活倒计时 → 到点开下一波。
+// ============================================================================
+
 #define CVAR_FLAG FCVAR_NOTIFY
+#define ENGINE_SCREEN_VIS_Z 33.0        // 筛点阶段可见性取样高度：候选位置 +33（约特感胸腔）
+#define ENGINE_SPAWN_VIS_Z  58.0        // 最终选点可见性取样高度：候选取点位置 +58
 #define TEAM_SURVIVOR 2
 #define TEAM_INFECTED 3
-#define NAV_SEARCH_RANGE 250.0
-#define MIN_SPAWN_POS_DISTANCE 100.0
-#define MAX_CLIENTS MAXPLAYERS + 1
-#define TOTAL_ENTITY_LIMIT 28
+#define MAX_CLIENTS (MAXPLAYERS + 1)
 #define GAMEDATA "spawn_infected_nolimit"
+#define NAV_RANGE 250.0                 // 寻路预算的模糊区间，避免点位在临界值上反复被判死
+#define MIN_SPAWN_POS_DISTANCE 100.0    // 同批候选刷点之间的最小间距
 
-#define MODEL_SMOKER "models/infected/smoker.mdl"
-#define MODEL_BOOMER "models/infected/boomer.mdl"
-#define MODEL_HUNTER "models/infected/hunter.mdl"
-#define MODEL_SPITTER "models/infected/spitter.mdl"
-#define MODEL_JOCKEY "models/infected/jockey.mdl"
-#define MODEL_CHARGER "models/infected/charger.mdl"
+// 特感职业编号，和引擎 ZombieClassType 一致（Z_TANK 仅作枚举对照，本插件不发 Tank）
+#define Z_SMOKER 1
+#define Z_BOOMER 2
+#define Z_HUNTER 3
+#define Z_SPITTER 4
+#define Z_JOCKEY 5
+#define Z_CHARGER 6
+#define Z_TANK 8
+#define Z_COUNT 7                       // 数组大小：下标 0..6，0 留空
 
-// ===== 刷点距离、卡死检测与位置筛选参数 =====
-const float SURVIVOR_DIST_THRESHOLD = 400.0; // 非领头生还者附近收集导航区的距离。
-const float STUCK_MOVE_THRESHOLD = 100.0; // 两次检测间位移小于该值，视为可能卡死。
-const int STUCK_COUNT_STEP = 5;            // 每次疑似卡死增加的计数。
-const float SPAWN_DIST_DEFAULT = 500.0;    // 每轮寻找刷点的初始距离。
-const float SPAWN_Z_OFFSET = 45.0;         // 站立状态可见性检测的射线高度偏移。
-const float CROUCH_SPAWN_Z_OFFSET = 25.0;  // 高处的备选检测使用更低的蹲姿射线高度。
-const float HIGH_SPAWN_HEIGHT = 100.0;     // 刷点高出最近生还者该高度时启用高处补偿。
-const float HIGH_PATH_COMPENSATION_MULT = 2.0; // 高差折算为寻路距离上限的倍率。
-const float HIGH_PATH_COMPENSATION_MAX = 400.0;  // 高处寻路补偿的最大值。
-const float LOW_SPAWN_WEIGHT = 0.10;       // 明显低于生还者的候选点权重。
-const float VERY_LOW_SPAWN_WEIGHT = 0.05;  // 极低处候选点权重，降低不可达位置的优先级。
+// ---- 刷点与巡检参数 ----
+const float SURV_DIST = 400.0;          // 非领头生还者周围收集导航区的半径
+const float STUCK_MOVE = 100.0;         // 离出生点位移小于该值，视为可能卡死
+const int   STUCK_STEP = 5;             // 每巡检一次（0.5 秒）累加的疑似卡死计数
+const float DIST_DEFAULT = 500.0;       // 每轮找点的起始搜索半径（到顶后也回到这个值）
+const float DIST_STEP = 100.0;          // 找不到点时的半径步长
+const float HIGH_MULT = 1.3;            // 高差折算成寻路预算的倍率
+const float HIGH_MAX = 600.0;           // 高处补偿上限（屋顶绕下来真实路径常 1200+，太低会把高处点位全否掉）
+const float HIGH_VIS_HEIGHT = 100.0;    // 高差超过该值时，终审失败后再用 +33 低取样复核一次
+const float BATCH_SPAWN_SEPARATION = 400.0; // 同波点位间距：优先选离本波已刷点至少这么远的候选
+const int   RECENT_SPAWN_MAX = 24;          // 跨波保留的近期刷点数量
+const float RECENT_SPAWN_RADIUS = 350.0;    // 距近期刷点小于该值视为重复点位
+const float RECENT_SPAWN_WEIGHT = 0.05;     // 重复点位的抽中权重倍率
+const float LOW_SPAWN_HEIGHT = -80.0;       // 低于最近生还者该高度开始降权
+const float LOW_SPAWN_WEIGHT = 0.20;        // 低于 -80 时的抽中权重
+const float VERY_LOW_SPAWN_HEIGHT = -250.0; // 低于最近生还者该高度重降权
+const float VERY_LOW_SPAWN_WEIGHT = 0.05;   // 低于 -250 时的抽中权重
+const float RESPAWN_MULT = 1.5;         // 复活间隔基准倍率（6 特时）
+const float KICK_DELAY = 0.2;           // 特感死亡后延迟多久踢掉尸体客户端
+const float DOOR_DIST = 120.0;          // 巡检时顺手拆门的搜索半径
+const float DOOR_DMG = 1200.0;          // 拆门伤害
 
-const float SPAWN_DIST_STEP = 100.0;       // 找不到足够刷点时，每次扩大搜索距离。
-const float RESPAWN_DELAY_MULT = 1.5;      // 计算复活间隔时使用的基础倍率。
-const float KICK_BOT_DELAY = 0.2;          // 特感死亡后延迟清理 Bot，避开死亡事件处理过程。
-// 自动破坏特感附近的门，减少被门阻挡造成的卡死。
-const float DOOR_DAMAGE_DIST = 120.0;
-const float DOOR_DAMAGE = 1200.0;
-#define DOOR_DMG_TYPE (1 << 1)
+#define DOOR_DMG_TYPE (1 << 1)          // DMG_BLAST
 
-#define BOT_SOLID_FLAGS 16
-#define BOT_MOVETYPE_WALK 2
-
-#define NAME_CreateSmoker "NextBotCreatePlayerBot<Smoker>"
-#define NAME_CreateBoomer "NextBotCreatePlayerBot<Boomer>"
-#define NAME_CreateHunter "NextBotCreatePlayerBot<Hunter>"
-#define NAME_CreateSpitter "NextBotCreatePlayerBot<Spitter>"
-#define NAME_CreateJockey "NextBotCreatePlayerBot<Jockey>"
-#define NAME_CreateCharger "NextBotCreatePlayerBot<Charger>"
-#define NAME_InfectedAttackSurvivorTeam "Infected::AttackSurvivorTeam"
+// 职业名 / Bot 模板名 / 模型路径，下标即职业编号
+static const char zNames[][] = {"", "smoker", "boomer", "hunter", "spitter", "jockey", "charger"};
+static const char zBotNames[][] = {"", "Smoker", "Boomer", "Hunter", "Spitter", "Jockey", "Charger"};
+static const char zModels[][] = {"", "models/infected/smoker.mdl", "models/infected/boomer.mdl",
+    "models/infected/hunter.mdl", "models/infected/spitter.mdl", "models/infected/jockey.mdl",
+    "models/infected/charger.mdl"};
 
 public Plugin myinfo = {
     name = "Direct InfectedSpawn",
     author = "Caibiii",
-    description = "特感刷新控制，传送落后特感（换图崩溃加固版）",
-    version = "2026.11.29",
+    description = "特感刷新控制，传送落后特感",
+    version = "2026.12.13",
     url = "https://github.com/Caibiii/AnneServer"
 };
 
-// ===== Gamedata 与引擎函数句柄 =====
-Handle hConf = null; // spawn_infected_nolimit.txt 游戏配置文件。
-static Handle hCreateSmoker = null, hCreateBoomer = null, hCreateHunter = null;
-static Handle hCreateSpitter = null, hCreateJockey = null, hCreateCharger = null; // 六类特感的 NextBot 创建函数。
-static Handle hInfectedAttackSurvivorTeam = null; // 调用特感主动进攻生还者的引擎函数。
+// ============================================================================
+//  全局状态
+// ============================================================================
 
-// ===== 插件配置 =====
-ConVar h_Cvar_SiLimit, h_Cvar_SiInterval, h_Cvar_SpawnMinDist, h_Cvar_Alone, h_Cvar_Hunter, ReturnBlood, Hud_Text;
-ConVar h_Cvar_MaxProcessPerFrame, h_Cvar_NavAreaScanPerFrame, h_Cvar_PathBuildPerFrame, h_Cvar_StuckMaxCount, h_Cvar_SpawnDistMax;
-ConVar h_Cvar_WeakSiThreshold; // l4d_infected_limit 低于该值时禁止生成 Boomer/Spitter。
-ConVar h_Cvar_SvPressureMs, h_Cvar_SvCriticalMs, h_Cvar_SvRecoverMs, h_Cvar_SvRecoverDelay; // 服务器帧耗时压力与恢复阈值。
+// ---- gamedata 句柄与 SDKCall ----
+static Handle hConf;                    // 本插件的 gamedata 配置
+static Handle hCreateBot[Z_COUNT];      // NextBotCreatePlayerBot<职业>，下标即职业编号
+static Handle hVisTeam;                 // CDirectorTacticalServices::IsVisibleToTeam
+static Handle hAttack;                  // Infected::AttackSurvivorTeam
 
-// ===== 刷点缓存与任务队列 =====
-ArrayList h_ArrayList_NearAreas, h_ArrayList_AvailableInfectedClasses, h_ArrayList_AllNavAreas; // 附近导航区、可抽特感类型、全图有效导航区。
-ArrayList h_ArrayList_ValidSpawnPositions;       // 已通过可见性、距离及寻路验证的候选点。
-StringMap h_Map_PathFailCache;                   // 记录失败寻路，避免反复计算同一对导航区。
-float g_f_NextRespawnTime = -1.0;                // 下一批特感的游戏时间，负数表示未安排。
+// ---- cvar 句柄 ----
+ConVar cLimit, cInterval, cMinDist, cAlone, cHunter, cBlood, cHud;
+ConVar cProc, cScan, cPath, cStuck, cDistMax, cWeak, cPressure, cCritical, cRecover, cRecoverDelay,
+       cEngineCheck;
 
-// ===== 分帧任务与性能控制状态 =====
-static bool g_b_FrameTaskLock = false;           // 防止重复启动附近导航区扫描任务。
-static int g_i_ValidAreaScanIdx = 0;             // 候选刷点筛选的处理进度。
-static bool g_b_IsFindingSpawnArea = false;      // OnGameFrame 是否正在分帧筛选刷点。
-int g_i_SiLimit = 0, g_i_InfectedStuckCount[MAX_CLIENTS] = {0}, g_i_TeleportQueueIndex = 0, g_i_MaxSpawnCount = 0; // 特感上限、各 Bot 卡死计数、待重刷数、待新生成数。
-int g_i_NearAreaScanIdx = 0;                     // 全图导航区扫描的处理进度。
-int g_i_FirstSpawnRetry = 0;                     // 首次刷特等待游戏状态就绪的重试次数。
-int g_i_MaxProcessPerFrame = 15, g_i_NavAreaScanPerFrame = 400, g_i_PathBuildPerFrame = 20, g_i_StuckMaxCount = 50; // 配置中的每帧工作量及卡死上限。
-int g_i_WeakSiThreshold = 4; // l4d_infected_limit 低于该值时不上 Boomer/Spitter，0 表示关闭该限制。
-int g_i_DynamicPathBuildPerFrame = 20, g_i_DynamicNavAreaScanPerFrame = 800; // 根据服务器负载动态调整后的每帧工作量。
-float g_f_SvPressureMs = 10.53, g_f_SvCriticalMs = 11.11, g_f_SvRecoverMs = 10.53, g_f_SvRecoverDelay = 1.0;
-float g_f_LastGameFrameTime = 0.0, g_f_SmoothedFrameMs = 0.0, g_f_SvRecoveryStartTime = 0.0; // 上帧时间、平滑帧耗时、开始恢复性能的时间。
-float g_f_SpawnDistMax = 1250.0;
-float g_f_SpawnDistance = 0.0, g_f_SpawnInterval = 0.0, g_f_SpawnMinDistance = 0.0; // 当前搜索半径、基础复活间隔、最小刷点距离。
-float g_f_InfectedLastPos[MAX_CLIENTS][3];       // 各特感上次检测时的位置，用于判断位移。
-bool g_b_IsLateSpawn = false;                    // 本批生成结束后是否开始安排下一次复活。
+// ---- 导航区与候选池 ----
+static ArrayList hNear;                 // 本波扫描命中的导航区（Address）
+static ArrayList hAllAreas;             // 全图导航区（OnMapStart 后填充，并滤掉不可刷的区域）
+static ArrayList hValid;                // 已通过筛点的候选刷点坐标（三个 float 一组）
+static ArrayList hPool;                 // 职业袋子：某个职业场上已有几只，就少放几个进来
+static ArrayList hBatch;                // 本波已刷出的特感坐标（同波间距判断用）
+static ArrayList hRecent;               // 近期已刷点坐标（跨波去重，最多 RECENT_SPAWN_MAX 个）
+static StringMap hPathFail;             // 寻路失败缓存："起点区:终点区" -> 已失败过的最大寻路预算
 
-// 地图就绪标记：只有导航区地址有效时才允许刷点 / 寻路 / 调引擎函数
-static bool g_bMapReady = false;
-static int g_i_NavInitRetry = 0;
+// ---- 波次状态 ----
+static bool g_bReady;                   // 导航区就绪，允许所有刷点逻辑
+static bool g_bTask;                    // 正在分帧扫描导航区
+static bool g_bFinding;                 // 正在逐帧筛候选点
+static bool g_bLate;                    // 本波刚结束，等 Timer_Tick 起倒计时
+static bool g_bWaveActive;              // 本波还在跑（名额没减到 0）
+static int  g_iMaxSpawn;                // 本波剩余名额：StartWave 赋值，刷出一只减 1，别处不改
+static int  g_iRequeue;                 // 卡死踢出后允许补刷的名额（不占 g_iMaxSpawn）
+static float g_fDist;                   // 本轮搜索半径
+static float g_fDistMax = 1250.0;       // 搜索半径上限（spawn_dist_max）
 
-char g_sz_InfectedNames[][] = {"", "smoker", "boomer", "hunter", "spitter", "jockey", "charger"};
+// ---- 巡检与刷出顺序 ----
+static int g_iStuck[MAX_CLIENTS];       // 每只特感的疑似卡死计数
+static int g_iStuckMax = 50;            // 超过该值就踢掉重刷（stuck_max_count）
+static int g_iSpawnSeq[MAX_CLIENTS];    // 刷出顺序，超额回收时用来挑最早刷的那只
+static int g_iSeq;                      // 刷出序号计数器
 
-// 插件加载：创建全部缓存，初始化引擎函数、配置项、事件监听和运行时参数。
+// ---- 复活节奏 ----
+static float g_fInterval;               // 基础复活间隔
+static float g_fNextSpawn = -1.0;       // 下一波开波时刻（-1 表示不排队）
+
+// ---- 生还者快照（每次用到前 RefreshSurvs 刷新）----
+static bool  g_bAlive[MAX_CLIENTS];     // 该槽位是否是在场存活生还者
+static float g_fOrigin[MAX_CLIENTS][3]; // 脚下坐标
+static float g_fLastPos[MAX_CLIENTS][3];// 特感出生点（卡死判定用）
+
+// ---- 性能降载 ----
+static int   g_iProc = 40, g_iScan = 1200, g_iPath = 30;   // 配置值
+static int   g_iDynPath = 30, g_iDynScan = 1200;           // 当前实际生效值（压力大时下调）
+static float g_fPressure = 10.53, g_fCritical = 11.11, g_fRecover = 10.53, g_fRecoverDelay = 0.5;
+static float g_fLastFrame, g_fSmooth, g_fRecoverStart;      // 帧间隔采样 / 平滑值 / 恢复计时起点
+static float g_fMinDist;                                   // spawn_min_dist
+static int   g_iLimit;                                     // 特感上限
+static int   g_iWeakLimit = 4;                             // 少于该数量时不发 Boomer/Spitter
+
+// ---- 筛点游标 ----
+static int g_iValidIdx;                 // hNear 里已处理到的位置
+static int g_iAreaIdx;                  // hAllAreas 里已扫描到的位置
+static int g_iRetry;                    // 首波“等生还者出安全区”的重试计数
+static int g_iAreaRetry;                // 导航区列表为空的初始化重试计数
+
+// ---- 实体类名缓存（射线过滤器用；实体销毁即失效）----
+// 只缓存“是不是 env_physics_blocker”，避免每条射线都查一次类名。
+#define MAX_ENTITY_INDEX 2048
+enum { ENT_UNKNOWN = 0, ENT_PLAIN, ENT_BLOCKER }
+static int g_iEntType[MAX_ENTITY_INDEX];
+
+// ============================================================================
+//  生命周期
+// ============================================================================
+
 public void OnPluginStart() {
-    h_ArrayList_NearAreas = new ArrayList();
-    h_ArrayList_AvailableInfectedClasses = new ArrayList();
-    h_ArrayList_AllNavAreas = new ArrayList();
-    h_ArrayList_ValidSpawnPositions = new ArrayList(3);
-    h_Map_PathFailCache = new StringMap();
-    GetGamedata();
-    RegisterConVars();
-    HookGameEvents();
-    LoadConVarValues();
+    hNear = new ArrayList(); hPool = new ArrayList(); hAllAreas = new ArrayList();
+    hValid = new ArrayList(3);
+    hBatch = new ArrayList(3); hRecent = new ArrayList(3);
+    hPathFail = new StringMap();
+    GetGamedata(); RegisterConVars(); HookGameEvents(); LoadCvars();
 }
 
-// 插件卸载：释放动态容器与 Gamedata 句柄，避免残留资源。
-public void OnPluginEnd()
-{
-    delete h_ArrayList_NearAreas;
-    delete h_ArrayList_AvailableInfectedClasses;
-    delete h_ArrayList_AllNavAreas;
-    delete h_ArrayList_ValidSpawnPositions;
-    delete h_Map_PathFailCache;
-	delete hConf;
+public void OnMapStart() {
+    CountdownStop();
+    g_bReady = false; g_iRetry = 0; g_iAreaRetry = 0;
+    ResetAll(true);
+    hAllAreas.Clear(); PrecacheModels();
+    // 导航区必须在 OnMapStart 之后至少一帧才能安全读取
+    CreateTimer(0.2, Timer_InitAreas, _, TIMER_FLAG_NO_MAPCHANGE);
+    CreateTimer(0.5, Timer_Tick, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
 }
 
-// 地图开始：清空旧回合状态、预载模型，并启动导航初始化和周期卡死检测。
-public void OnMapStart()
-{
-	if (SpawnCountdown_IsRunning())
-	{
-		SpawnCountdown_Stop();
-	} 
-    g_bMapReady = false;
-    g_i_NavInitRetry = 0;
-    ResetPluginStatus(true);
-	h_ArrayList_AllNavAreas.Clear();
-	// 关键修复：导航区不能在 OnMapStart 内直接抓取（官方要求 OnMapStart 之后至少 1 帧），
-	// 旧写法拿到的 NavArea 地址无效，之后一读属性就随机崩服。
-    PrecacheInfectedModels();
-	CreateTimer(0.2, Timer_InitNavAreas, _, TIMER_FLAG_NO_MAPCHANGE);
-	CreateTimer(0.5, Timer_CheckInfectedStuck, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+public void OnMapEnd() {
+    g_bReady = false;
+    ResetAll();
 }
 
-// 导航区收集：等地图真正跑起来再取，拿到的才是有效地址
-public Action Timer_InitNavAreas(Handle h_Timer)
-{
-    h_ArrayList_AllNavAreas.Clear();
-    L4D_GetAllNavAreas(h_ArrayList_AllNavAreas);
-
-    if (h_ArrayList_AllNavAreas.Length == 0)
-    {
-        if (++g_i_NavInitRetry <= 3)
-        {
-            CreateTimer(1.0, Timer_InitNavAreas, _, TIMER_FLAG_NO_MAPCHANGE);
-        }
-        else
-        {
-            LogError("[InfectedControl] 导航区列表为空，本图特感刷点不可用");
-        }
-        return Plugin_Stop;
-    }
-
-    g_bMapReady = true;
-    g_i_NavInitRetry = 0;
-
-    // 剔除避让区 / 检查点区 / 电梯区，必须在导航区就绪之后做
-    CreateTimer(2.0, Timer_ProcessSafeAreaNavAreas, _, TIMER_FLAG_NO_MAPCHANGE);
-    return Plugin_Stop;
+// 实体槽位复用后类名可能变，销毁即让缓存失效
+public void OnEntityDestroyed(int entity) {
+    if (entity >= 0 && entity < MAX_ENTITY_INDEX) g_iEntType[entity] = ENT_UNKNOWN;
 }
 
-// 换图瞬间就关掉所有刷点 / 寻路入口，避免旧地图 NavArea 地址被继续解引用
-public void OnMapEnd()
-{
-    g_bMapReady = false;
-    ResetPluginStatus();
+public void OnPluginEnd() {
+    delete hNear; delete hPool; delete hAllAreas; delete hValid;
+    delete hBatch; delete hRecent; delete hPathFail;
+    for (int z = Z_SMOKER; z <= Z_CHARGER; z++) delete hCreateBot[z];
+    delete hAttack;
+    delete hVisTeam;
+    delete hConf;
 }
 
-// 注册所有 ConVar；AddChangeHook 用于修改配置后立即同步到运行变量。
-void RegisterConVars()
-{
-	Hud_Text = CreateConVar("Hud_Text", "0", "是否开启HUD", CVAR_FLAG, true, 0.0, true, 1.0);
-	ReturnBlood = CreateConVar("ReturnBlood", "0", "是否开启杀特回血2HP", CVAR_FLAG, true, 0.0, true, 1.0);
-	h_Cvar_Alone = CreateConVar("AloneMode", "0", "是否开启单人装逼模式", CVAR_FLAG, true, 0.0, true, 1.0);
-	h_Cvar_Hunter = CreateConVar("HunterMode", "0", "是否开启Hunter模式", CVAR_FLAG, true, 0.0, true, 1.0);
-    h_Cvar_SiLimit = CreateConVar("l4d_infected_limit", "6", "一次刷出多少特感", CVAR_FLAG, true, 0.0);
-    h_Cvar_SiInterval = CreateConVar("versus_special_respawn_interval", "16.0", "对抗模式下刷特基础时间；以6特×1.5为基准，每增减1特倍率增减0.1", CVAR_FLAG, true, 0.0);
-    h_Cvar_SpawnMinDist = CreateConVar("spawn_min_dist", "250.0", "刷特最近距离设定", CVAR_FLAG, true, 0.0);
-    h_Cvar_SiInterval.AddChangeHook(OnSpawnIntervalChanged);
-    h_Cvar_SiLimit.AddChangeHook(OnSiLimitChanged);
-    h_Cvar_SpawnMinDist.AddChangeHook(OnSpawnMinDistChanged);
-    h_Cvar_MaxProcessPerFrame = CreateConVar("max_process_per_frame", "20", "每帧处理候选刷点数量上限(性能)", CVAR_FLAG, true, 1.0, true, 100.0);
-    h_Cvar_NavAreaScanPerFrame = CreateConVar("nav_area_scan_per_frame", "800", "每帧扫描附近导航区域数量上限(性能)", CVAR_FLAG, true, 1.0, true, 2000.0);
-    h_Cvar_PathBuildPerFrame = CreateConVar("path_build_per_frame", "20", "每帧导航路径计算次数上限", CVAR_FLAG, true, 1.0, true, 100.0);
-    h_Cvar_SvPressureMs = CreateConVar("spawn_sv_pressure_ms", "10.53", "服务器低于95FPS时每帧寻路固定降至5次(帧耗时毫秒)", CVAR_FLAG, true, 1.0, true, 200.0);
-    h_Cvar_SvCriticalMs = CreateConVar("spawn_sv_critical_ms", "11.11", "服务器低于90FPS时每帧寻路固定降至1次(帧耗时毫秒)", CVAR_FLAG, true, 1.0, true, 200.0);
-    h_Cvar_SvRecoverMs = CreateConVar("spawn_sv_recover_ms", "10.53", "服务器高于95FPS时恢复正常寻路次数(帧耗时毫秒)", CVAR_FLAG, true, 1.0, true, 200.0);
-    h_Cvar_SvRecoverDelay = CreateConVar("spawn_sv_recover_delay", "0.5", "FPS持续高于95多少秒后恢复正常找位压力", CVAR_FLAG, true, 0.0, true, 60.0);
-    h_Cvar_StuckMaxCount = CreateConVar("stuck_max_count", "50", "特感卡住计数上限，超过后传送重刷", CVAR_FLAG, true, 1.0, true, 500.0);
-    h_Cvar_SpawnDistMax = CreateConVar("spawn_dist_max", "1250.0", "刷特距离上限，超过后重置为默认距离", CVAR_FLAG, true, 100.0, true, 5000.0);
-    h_Cvar_WeakSiThreshold = CreateConVar("si_weak_spawn_threshold", "4", "l4d_infected_limit 低于该值时不再生成 Boomer/Spitter，0 = 关闭该限制", CVAR_FLAG, true, 0.0, true, 16.0);
-    h_Cvar_MaxProcessPerFrame.AddChangeHook(OnPerfCvarsChanged);
-    h_Cvar_NavAreaScanPerFrame.AddChangeHook(OnPerfCvarsChanged);
-    h_Cvar_PathBuildPerFrame.AddChangeHook(OnPerfCvarsChanged);
-    h_Cvar_SvPressureMs.AddChangeHook(OnPerfCvarsChanged);
-    h_Cvar_SvCriticalMs.AddChangeHook(OnPerfCvarsChanged);
-    h_Cvar_SvRecoverMs.AddChangeHook(OnPerfCvarsChanged);
-    h_Cvar_SvRecoverDelay.AddChangeHook(OnPerfCvarsChanged);
-    h_Cvar_StuckMaxCount.AddChangeHook(OnPerfCvarsChanged);
-    h_Cvar_SpawnDistMax.AddChangeHook(OnPerfCvarsChanged);
-    h_Cvar_WeakSiThreshold.AddChangeHook(OnPerfCvarsChanged);
-}
-
-// 监听死亡和回合事件，分别负责 Bot 清理、开局重置及回合结束停刷。
-void HookGameEvents() {
-    HookEvent("player_death", OnPlayerDeath, EventHookMode_PostNoCopy);
-    HookEvent("round_start", OnRoundStart, EventHookMode_PostNoCopy);
-    HookEvent("finale_win", OnRoundEnd, EventHookMode_PostNoCopy);
-    HookEvent("map_transition", OnRoundEnd, EventHookMode_PostNoCopy);
-    HookEvent("mission_lost", OnRoundEnd, EventHookMode_PostNoCopy);
-}
-
-// 首位生还者离开安全区的回调：停止旧倒计时，并安排立即首刷。
-public Action L4D_OnFirstSurvivorLeftSafeArea(int client)
-{
-	g_f_NextRespawnTime = -1.0;
-	if (SpawnCountdown_IsRunning())
-	{
-		SpawnCountdown_Stop();
-	}
-	// 离开安全区立即首刷，不经过 0.5 秒计时器粒度
-	g_i_FirstSpawnRetry = 0;
-	CreateTimer(0.0, Timer_InstantFirstSpawn, _, TIMER_FLAG_NO_MAPCHANGE);
-	return Plugin_Continue;
-}
-
-// 离开安全区后尽快触发首刷；若游戏尚未标记离开状态则短暂重试，
-// 多次失败后回退到原来的 0.5 秒计时器逻辑，保证不会漏刷。
-public Action Timer_InstantFirstSpawn(Handle h_Timer)
-{
-	if (!g_bMapReady)
-	{
-		return Plugin_Stop;
-	}
-	if (!L4D_HasAnySurvivorLeftSafeArea())
-	{
-		if (++g_i_FirstSpawnRetry <= 10)
-		{
-			CreateTimer(0.1, Timer_InstantFirstSpawn, _, TIMER_FLAG_NO_MAPCHANGE);
-		}
-		else
-		{
-			g_f_NextRespawnTime = GetGameTime();
-		}
-		return Plugin_Stop;
-	}
-	g_i_FirstSpawnRetry = 0;
-	TriggerNewInfectedSpawn();
-	return Plugin_Stop;
-}
-
-// 清理全图导航区缓存：移除无效地址，以及避让区、检查点和电梯区域。
-public Action Timer_ProcessSafeAreaNavAreas(Handle h_Timer) {
-    if (!g_bMapReady)
-    {
-        return Plugin_Stop;
-    }
-    for (int i = h_ArrayList_AllNavAreas.Length - 1; i >= 0; i--)
-	{
-        Address h_NavArea = h_ArrayList_AllNavAreas.Get(i);
-        if (h_NavArea == Address_Null)
-		{
-			h_ArrayList_AllNavAreas.Erase(i);
-			continue;
-		}
-        if ((L4D_GetNavArea_AttributeFlags(h_NavArea) & NAV_BASE_AVOID) || L4D_GetNavArea_SpawnAttributes(h_NavArea) & NAV_SPAWN_CHECKPOINT || L4D_NavArea_GetElevator(h_NavArea) > 0)
-		{
-            h_ArrayList_AllNavAreas.Erase(i);
-			
-        }
-    }
-    return Plugin_Stop;
-}
-
-// 第一阶段：分帧扫描全图导航区，收集领头生还者搜索半径内、其他生还者附近的区域。
-// 每帧只处理限定数量，处理完后进入候选刷点精细筛选。
-stock void FindSurvivorNearNavAreas()
-{
-    if (!g_bMapReady)
-    {
-        g_b_FrameTaskLock = false;
-        g_b_IsFindingSpawnArea = false;
-        return;
-    }
-    if (g_i_NearAreaScanIdx == 0)
-	{
-        h_ArrayList_NearAreas.Clear();
-    }
-    int i_ProcessedCount = 0;
-    float f_SpawnPos[3];
-    int i_TargetSurvivor = GetFirstValidSurvivor();
-    int i_Survivors[MAX_CLIENTS], i_SurvivorCount = 0;
-    float f_SurvivorPositions[MAX_CLIENTS][3];
-    for (int i_Survivor = 1; i_Survivor <= MaxClients; i_Survivor++)
-	{
-		if (!IsValidSurvivor(i_Survivor) || !IsPlayerAlive(i_Survivor) || IsSurvivorPinned(i_Survivor)) continue;
-		i_Survivors[i_SurvivorCount] = i_Survivor;
-		GetClientAbsOrigin(i_Survivor, f_SurvivorPositions[i_SurvivorCount]);
-		i_SurvivorCount++;
-	}
-    while (g_i_NearAreaScanIdx < h_ArrayList_AllNavAreas.Length && i_ProcessedCount < g_i_DynamicNavAreaScanPerFrame)
-    {
-        Address h_NavArea = h_ArrayList_AllNavAreas.Get(g_i_NearAreaScanIdx);
-        if (h_NavArea == Address_Null)
-		{
-			g_i_NearAreaScanIdx++;
-			i_ProcessedCount++;
-			continue;
-		}
-		L4D_FindRandomSpot(h_NavArea, f_SpawnPos);
-        for (int i_SurvivorIdx = 0; i_SurvivorIdx < i_SurvivorCount; i_SurvivorIdx++)
-		{
-            int i_Survivor = i_Survivors[i_SurvivorIdx];
-            float f_DistThreshold = (i_Survivor == i_TargetSurvivor) ? g_f_SpawnDistance : SURVIVOR_DIST_THRESHOLD;
-            if (GetVectorDistance(f_SpawnPos, f_SurvivorPositions[i_SurvivorIdx]) < f_DistThreshold)
-            {
-                h_ArrayList_NearAreas.Push(h_NavArea);
-                break;
-            }
-        }
-        g_i_NearAreaScanIdx++;
-        i_ProcessedCount++;
-    }
-    if (g_i_NearAreaScanIdx >= h_ArrayList_AllNavAreas.Length)
-	{
-        g_i_NearAreaScanIdx = 0;
-        g_b_FrameTaskLock = false;
-        RequestFrame(StartFrameBasedSpawnAreaFilter);
-    }
-	else
-	{
-        RequestFrame(FindSurvivorNearNavAreas);
-    }
-}
-// 校验：幸存者是否被控制（舌头/扑击/骑乘等）
-stock bool IsSurvivorPinned(int client)
-{
-    return (GetEntPropEnt(client, Prop_Send, "m_tongueOwner") > 0) ||
-           (GetEntPropEnt(client, Prop_Send, "m_pounceAttacker") > 0) ||
-           (GetEntPropEnt(client, Prop_Send, "m_carryAttacker") > 0) ||
-           (GetEntPropEnt(client, Prop_Send, "m_pummelAttacker") > 0) ||
-           (GetEntPropEnt(client, Prop_Send, "m_jockeyAttacker") > 0);
-}
-// 开启第二阶段刷点筛选，重置处理进度并丢弃上一轮候选点。
-void StartFrameBasedSpawnAreaFilter() {
-    if (!g_bMapReady)
-    {
-        return;
-    }
-    g_i_ValidAreaScanIdx = 0;
-    g_b_IsFindingSpawnArea = true;
-    h_ArrayList_ValidSpawnPositions.Clear();
-}
-
-// 停止刷点筛选并清空缓存，用于重试或扩大搜索距离前重置任务。
-void StopFrameBasedSpawnAreaFilter() {
-    g_b_IsFindingSpawnArea = false;
-    g_i_ValidAreaScanIdx = 0;
-    h_ArrayList_ValidSpawnPositions.Clear();
-}
-
-// 强制特感激进模式
+// 引擎查询 cm_* 脚本值时强制返回 1：
+//   cm_ShouldHurry          → 特感不磨蹭
+//   cm_AggressiveSpecials   → 特感激进模式
 public Action L4D_OnGetScriptValueInt(const char[] s_Key, int &i_RetVal) {
     if ((strcmp(s_Key, "cm_ShouldHurry", false) == 0 || strcmp(s_Key, "cm_AggressiveSpecials", false) == 0) && i_RetVal != 1) {
         i_RetVal = 1;
@@ -381,922 +211,569 @@ public Action L4D_OnGetScriptValueInt(const char[] s_Key, int &i_RetVal) {
     return Plugin_Continue;
 }
 
-// 查询两个导航区是否曾在同等或更大寻路距离下失败；命中则跳过本次昂贵计算。
-bool IsCachedPathFailure(Address h_NavArea, Address h_SurvivorNavArea, float f_PathDist)
-{
-	char s_PathKey[32];
-	Format(s_PathKey, sizeof(s_PathKey), "%d:%d", view_as<int>(h_NavArea), view_as<int>(h_SurvivorNavArea));
-	float f_CachedFailDist;
-	return h_Map_PathFailCache.GetValue(s_PathKey, f_CachedFailDist) && f_CachedFailDist >= f_PathDist;
+// ============================================================================
+//  回合事件
+// ============================================================================
+public void OnRoundStart(Event e, const char[] n, bool b) {
+    ResetAll();
+    CreateTimer(1.0, Timer_ResetRoom, _, TIMER_FLAG_NO_MAPCHANGE);
 }
 
-// 缓存寻路失败时的最大距离，供后续候选点快速排除。
-void RememberPathFailure(Address h_NavArea, Address h_SurvivorNavArea, float f_PathDist)
-{
-	char s_PathKey[32];
-	Format(s_PathKey, sizeof(s_PathKey), "%d:%d", view_as<int>(h_NavArea), view_as<int>(h_SurvivorNavArea));
-	float f_CachedFailDist;
-	if (!h_Map_PathFailCache.GetValue(s_PathKey, f_CachedFailDist) || f_PathDist > f_CachedFailDist)
-	{
-		h_Map_PathFailCache.SetValue(s_PathKey, f_PathDist);
-	}
-}
+// 开回合一秒后再清一次：这时导演自己的刷特已经跑过一轮，一起收掉
+public Action Timer_ResetRoom(Handle t) { ResetAll(true); return Plugin_Stop; }
 
-// 根据平滑后的服务器帧耗时动态降载：高压减少寻路和导航扫描，持续恢复后再回到配置值。
-void UpdateAdaptivePathPressure()
-{
-	float f_Now = GetEngineTime();
-	if (g_f_LastGameFrameTime > 0.0)
-	{
-		float f_FrameMs = (f_Now - g_f_LastGameFrameTime) * 1000.0;
-		if (f_FrameMs > 0.0 && f_FrameMs < 250.0)
-		{
-			g_f_SmoothedFrameMs = (g_f_SmoothedFrameMs <= 0.0) ? f_FrameMs : g_f_SmoothedFrameMs * 0.8 + f_FrameMs * 0.2;
-			if (g_f_SmoothedFrameMs > g_f_SvCriticalMs)
-			{
-				g_f_SvRecoveryStartTime = 0.0;
-				g_i_DynamicNavAreaScanPerFrame = 400;
-				if (g_i_DynamicPathBuildPerFrame != 1)
-				{
-					g_i_DynamicPathBuildPerFrame = 1;
-				}
-			}
-			else if (g_f_SmoothedFrameMs > g_f_SvPressureMs)
-			{
-				g_f_SvRecoveryStartTime = 0.0;
-				g_i_DynamicNavAreaScanPerFrame = 400;
-				if (g_i_DynamicPathBuildPerFrame != 5)
-				{
-					g_i_DynamicPathBuildPerFrame = 5;
-				}
-			}
-			else if (g_f_SmoothedFrameMs < g_f_SvRecoverMs)
-			{
-				if (g_i_DynamicPathBuildPerFrame != g_i_PathBuildPerFrame || g_i_DynamicNavAreaScanPerFrame != g_i_NavAreaScanPerFrame)
-				{
-					if (g_f_SvRecoveryStartTime <= 0.0)
-					{
-						g_f_SvRecoveryStartTime = f_Now;
-					}
-					else if (f_Now - g_f_SvRecoveryStartTime >= g_f_SvRecoverDelay)
-					{
-						g_i_DynamicPathBuildPerFrame = g_i_PathBuildPerFrame;
-						g_i_DynamicNavAreaScanPerFrame = g_i_NavAreaScanPerFrame;
-						g_f_SvRecoveryStartTime = 0.0;
-					}
-				}
-				else
-				{
-					g_f_SvRecoveryStartTime = 0.0;
-				}
-			}
-			else
-			{
-				g_f_SvRecoveryStartTime = 0.0;
-			}
-		}
-	}
-	g_f_LastGameFrameTime = f_Now;
-}
+public void OnRoundEnd(Event e, const char[] n, bool b) { ResetAll(); }
 
-// 每帧主任务：无刷点任务时督促特感进攻；有任务时筛选不可见、距离合适且可寻路的候选点。
-// 可见性、最小距离和寻路检查都在这里完成，扫描结束后交给 ProcessInfectedSpawn 正式生成。
-public void OnGameFrame()
-{
-	if (!g_bMapReady)
-	{
-		return;
-	}
-	UpdateAdaptivePathPressure();
-	if (!g_b_IsFindingSpawnArea)
-	{
-		return;
-	}
-    int i_ProcessedCount = 0;
-    int i_PathBuildCount = 0;
-    int i_NearAreasLen = h_ArrayList_NearAreas.Length;
-	float f_SpawnPos[3];
-	Address h_NavArea;
-	float f_BaseSpawnDist;
-	switch (GetRandomInt(1, 2))
-	{
-		case 2:
-		{
-			f_BaseSpawnDist = g_f_SpawnDistance + NAV_SEARCH_RANGE;
-		}
-		default:
-		{
-			f_BaseSpawnDist = g_f_SpawnDistance;
-		}
-	}
-    while (g_i_ValidAreaScanIdx < i_NearAreasLen && i_ProcessedCount < g_i_MaxProcessPerFrame)
-    {
-        h_NavArea = h_ArrayList_NearAreas.Get(g_i_ValidAreaScanIdx);
-        if (h_NavArea == Address_Null)
-		{
-			g_i_ValidAreaScanIdx++;
-			i_ProcessedCount++;
-			continue;
-		}
-		L4D_FindRandomSpot(h_NavArea, f_SpawnPos);
-		if(!IsTooCloseToExistingPositions(f_SpawnPos))
-		{
-			int i_ClosestSurvivor;
-			float f_ClosestDist;
-			if(!IsSpawnPositionVisible(f_SpawnPos, h_NavArea, i_ClosestSurvivor, f_ClosestDist) && i_ClosestSurvivor != -1)
-			{
-				if (!L4D_IsPlayerHangingFromLedge(i_ClosestSurvivor) && !L4D_IsPlayerIncapacitated(i_ClosestSurvivor) && !IsSurvivorPinned(i_ClosestSurvivor)
-					&& i_PathBuildCount < g_i_DynamicPathBuildPerFrame)
-				{
-					//Address h_SurvivorNavArea = L4D_GetLastKnownArea(i_ClosestSurvivor);
-					float vecPos[3];
-					GetClientAbsOrigin(i_ClosestSurvivor, vecPos);
-					Address h_SurvivorNavArea = L4D_GetNearestNavArea(vecPos, 300.0, false, false, false, 3);
-					float f_PathDist = GetSpawnPathDistance(f_SpawnPos, i_ClosestSurvivor, f_BaseSpawnDist);
-					bool b_PathFound = false;
-					if (h_SurvivorNavArea != Address_Null && !IsCachedPathFailure(h_NavArea, h_SurvivorNavArea, f_PathDist))
-					{
-						b_PathFound = L4D2_NavAreaBuildPath(h_NavArea, h_SurvivorNavArea, f_PathDist, TEAM_INFECTED, false);
-						i_PathBuildCount++;
-						if (!b_PathFound)
-						{
-							RememberPathFailure(h_NavArea, h_SurvivorNavArea, f_PathDist);
-						}
-					}
-					if (b_PathFound)
-					{
-						h_ArrayList_ValidSpawnPositions.PushArray(f_SpawnPos, 3);
-					}
-				}
-			}
-		}
-		g_i_ValidAreaScanIdx++;
-		i_ProcessedCount++;
+// 特感死亡：延迟踢掉尸体客户端（Spitter 尸体有特殊用途，不踢）；
+// ReturnBlood 开着时给击杀的生还者回 2 点血。
+public void OnPlayerDeath(Event e, const char[] n, bool b) {
+    int v = GetClientOfUserId(GetEventInt(e, "userid"));
+    int k = GetClientOfUserId(GetEventInt(e, "attacker"));
+    if (!IsInfBot(v)) return;
+    g_iStuck[v] = -1000;   // 标记已处理，巡检时跳过
+    if (GetEntProp(v, Prop_Send, "m_zombieClass") != Z_SPITTER) {
+        CreateTimer(KICK_DELAY, Timer_KickBot, GetClientUserId(v), TIMER_FLAG_NO_MAPCHANGE);
     }
-    if (g_i_ValidAreaScanIdx >= i_NearAreasLen)
-	{
-        if (g_i_MaxSpawnCount > 0 || g_i_TeleportQueueIndex > 0)
-		{
-            RequestFrame(ProcessInfectedSpawn);
-        }
-        g_b_IsFindingSpawnArea = false;
+    if (!IsSurvivor(k) || !cBlood.BoolValue) return;
+    int max = GetEntProp(k, Prop_Data, "m_iMaxHealth");
+    int hp = GetEntProp(k, Prop_Send, "m_iHealth") + 2;
+    if (hp > max) hp = max;
+    if (!L4D_IsPlayerIncapacitated(k)) SetEntProp(k, Prop_Send, "m_iHealth", hp);
+}
+
+// 延迟踢掉已死亡的特感 Bot 客户端（只踢 Bot，且确认还在游戏里 / 不在踢出队列）
+public Action Timer_KickBot(Handle t, int uid) {
+    if (!g_bReady) return Plugin_Stop;
+    int c = GetClientOfUserId(uid);
+    if (c > 0 && IsClientInGame(c) && !IsClientInKickQueue(c) && IsFakeClient(c)) {
+        g_iStuck[c] = -1000;
+        KickClient(c);
     }
-}
-
-// 正式生成特感：加权抽取候选点，再次检查可见性和卡住风险，然后创建并传送 Bot。
-// 优先处理卡死特感的重刷队列，再处理正常新增队列；数量不足时扩大范围重试。
-public void ProcessInfectedSpawn()
-{
-    if (!g_bMapReady)
-    {
-        return;
-    }
-    if (g_i_MaxSpawnCount + g_i_TeleportQueueIndex <= 0) {
-        return;
-    }
-    while (h_ArrayList_ValidSpawnPositions.Length > 0 && (g_i_MaxSpawnCount + g_i_TeleportQueueIndex) > 0)
-    {
-        float f_SpawnPos[3];
-        if (!GetRandomValidPositionFromCache(f_SpawnPos)) {
-            break;
-        }
-        Address NavArea = L4D_GetNearestNavArea(f_SpawnPos, NAV_SEARCH_RANGE, false, false, false, TEAM_INFECTED);
-		int i_DummyClient;
-		float f_DummyDist;
-        if (IsSpawnPositionVisible(f_SpawnPos, NavArea, i_DummyClient, f_DummyDist) || IsPositionStuck(f_SpawnPos))
-		{
-            continue;
-        }
-		int i_InfectedType;
-		if(h_Cvar_Hunter.BoolValue)
-		{
-			i_InfectedType = 3;
-		}
-		else
-		{
-			i_InfectedType = SelectRandomInfectedType();
-		}
-        int i_SpawnedClient = CreateInfected(g_sz_InfectedNames[i_InfectedType]);
-        if (i_SpawnedClient == -1 || !IsClientInGame(i_SpawnedClient)) {
-            continue;
-        }
-        if (g_i_TeleportQueueIndex > 0) {
-            g_i_TeleportQueueIndex--;
-        } else if (g_i_MaxSpawnCount > 0) {
-            g_i_MaxSpawnCount--;
-        }
-        InitInfectedSpawnState(i_SpawnedClient, f_SpawnPos);
-    }
-    if ((g_i_MaxSpawnCount + g_i_TeleportQueueIndex) > 0) {
-        AdjustSpawnDistanceAndRetry();
-    }
-}
-
-// 候选点不足时逐步扩大搜索距离；达到上限后回到默认距离重新寻找。
-void AdjustSpawnDistanceAndRetry()
-{
-    StopFrameBasedSpawnAreaFilter();
-    if (g_f_SpawnDistance >= g_f_SpawnDistMax)
-    {
-        g_f_SpawnDistance = SPAWN_DIST_DEFAULT;
-        if(!g_b_FrameTaskLock)
-        {
-            g_b_FrameTaskLock = true;
-            RequestFrame(FindSurvivorNearNavAreas);
-        }
-    }
-    else
-    {
-        g_f_SpawnDistance += SPAWN_DIST_STEP;
-        StartFrameBasedSpawnAreaFilter();
-        if(!g_b_FrameTaskLock)
-        {
-            g_b_FrameTaskLock = true;
-            RequestFrame(FindSurvivorNearNavAreas);
-        }
-    }
-}
-
-// 从候选缓存中按高度权重随机取点，不再检查近期历史或同批刷点间距。
-// 成功取出的点会立即从缓存删除，防止同一次处理重复使用。
-static bool GetRandomValidPositionFromCache(float f_SpawnPos[3])
-{
-    int i_ArrayLen = h_ArrayList_ValidSpawnPositions.Length;
-    if (i_ArrayLen == 0) return false;
-
-    float f_CandidatePos[3];
-    float f_TotalWeight = 0.0;
-    for (int i = 0; i < i_ArrayLen; i++)
-    {
-        h_ArrayList_ValidSpawnPositions.GetArray(i, f_CandidatePos, 3);
-        f_TotalWeight += GetSpawnPositionWeight(f_CandidatePos);
-    }
-
-    float f_RandomWeight = GetRandomFloat(0.0, f_TotalWeight);
-    int i_RandomIdx = i_ArrayLen - 1;
-    for (int i = 0; i < i_ArrayLen; i++)
-    {
-        h_ArrayList_ValidSpawnPositions.GetArray(i, f_CandidatePos, 3);
-        f_RandomWeight -= GetSpawnPositionWeight(f_CandidatePos);
-        if (f_RandomWeight <= 0.0)
-        {
-            i_RandomIdx = i;
-            break;
-        }
-    }
-
-    h_ArrayList_ValidSpawnPositions.GetArray(i_RandomIdx, f_SpawnPos, 3);
-    h_ArrayList_ValidSpawnPositions.Erase(i_RandomIdx);
-    return true;
-}
-
-// 计算候选点权重：默认 1.0，仅降低明显低于生还者的位置权重。
-static float GetSpawnPositionWeight(const float f_SpawnPos[3])
-{
-    float f_Weight = 1.0;
-    float f_SurvivorPos[3];
-    float f_ClosestDist = 999999.0;
-    float f_ClosestSurvivorZ = f_SpawnPos[2];
-    for (int i = 1; i <= MaxClients; i++)
-    {
-        if (!IsValidSurvivor(i) || !IsPlayerAlive(i)) continue;
-        GetClientAbsOrigin(i, f_SurvivorPos);
-        float f_Dist = GetVectorDistance(f_SpawnPos, f_SurvivorPos);
-        if (f_Dist < f_ClosestDist)
-        {
-            f_ClosestDist = f_Dist;
-            f_ClosestSurvivorZ = f_SurvivorPos[2];
-        }
-    }
-
-    float f_HeightDiff = f_SpawnPos[2] - f_ClosestSurvivorZ;
-    if (f_HeightDiff < -250.0)
-        f_Weight = VERY_LOW_SPAWN_WEIGHT;
-    else if (f_HeightDiff < -80.0)
-        f_Weight = LOW_SPAWN_WEIGHT;
-
-    return f_Weight;
-}
-
-// 每 0.5 秒执行：安排下一批复活、检查特感可见性与位移、处理近处的门，并在到点时触发刷特。
-// 正在控制生还者的特感跳过卡死检查，避免正常攻击被误判。
-public Action Timer_CheckInfectedStuck(Handle h_Timer)
-{
-    if (!g_bMapReady)
-    {
-        return Plugin_Continue;
-    }
-    if (g_b_IsLateSpawn && g_i_MaxSpawnCount <= 0 && g_f_NextRespawnTime < 0.0)
-    {
-		h_ArrayList_AvailableInfectedClasses.Clear();
-		if (SpawnCountdown_IsRunning())
-		{
-			SpawnCountdown_Stop();
-		}
-
-		float totalWait = GetRespawnInterval();
-		if(Hud_Text.BoolValue)
-		{
-			SpawnCountdown_Start(totalWait);
-		}
-		g_f_NextRespawnTime = GetGameTime() + totalWait;
-
-		g_b_IsLateSpawn = false;
-    }
-    for (int i_Client = 1; i_Client <= MaxClients; i_Client++)
-    {
-        if (!IsValidInfectedBot(i_Client) || !IsPlayerAlive(i_Client) || IsInfectedPinningSomeone(i_Client))
-        {
-            g_i_InfectedStuckCount[i_Client] = 0;
-            continue;
-        }
-        float f_CurrentPos[3];
-        GetClientAbsOrigin(i_Client, f_CurrentPos);
-		int i_DoorEnt = L4D_FindEntityByClassnameNearest("prop_door_rotating", f_CurrentPos, DOOR_DAMAGE_DIST);
-		if (i_DoorEnt > 0)
-		{
-			SDKHooks_TakeDamage(i_DoorEnt, i_Client, i_Client, DOOR_DAMAGE, DOOR_DMG_TYPE, _, f_CurrentPos);
-		}
-        //Address h_SpawnArea = L4D_GetLastKnownArea(i_Client);
-		Address h_SpawnArea = L4D_GetNearestNavArea(f_CurrentPos, 300.0, false, false, false, 3);
-        bool b_IsStuck = (!IsInfectedVisible(f_CurrentPos, h_SpawnArea))
-                      || GetVectorDistance(g_f_InfectedLastPos[i_Client], f_CurrentPos) < STUCK_MOVE_THRESHOLD;
-        if (b_IsStuck)
-		{           
-			ProcessInfectedStuck(i_Client);
-			L4D_WarpToValidPositionIfStuck(i_Client);
-		}
-        else
-		{
-            g_i_InfectedStuckCount[i_Client] = 0;
-		}
-    }
-	if (g_f_NextRespawnTime >= 0.0 && GetGameTime() >= g_f_NextRespawnTime)
-	{
-		g_f_NextRespawnTime = -1.0;
-		TriggerNewInfectedSpawn();
-	}
-    return Plugin_Continue;
-}
-
-// 累计卡死计数；超限后保留原特感类型，踢掉旧 Bot 并加入重刷队列。
-void ProcessInfectedStuck(int i_Client)
-{
-    if (g_i_InfectedStuckCount[i_Client] > g_i_StuckMaxCount)
-	{
-        g_f_SpawnDistance = SPAWN_DIST_DEFAULT;
-        g_i_InfectedStuckCount[i_Client] = -1000;
-        g_i_TeleportQueueIndex++;
-        h_ArrayList_AvailableInfectedClasses.Push(GetEntProp(i_Client, Prop_Send, "m_zombieClass"));
-		if (g_bMapReady)
-		{
-			KickClient(i_Client);
-		}
-        RequestFrame(StartFrameBasedSpawnAreaFilter);
-    }
-	else
-	{
-        g_i_InfectedStuckCount[i_Client] += STUCK_COUNT_STEP;
-    }
-}
-
-// 重置刷点、复活和队列状态；b_KickInfectedBots 为真时同时清理特感 Bot 并复活安全区内死亡生还者。
-void ResetPluginStatus(bool b_KickInfectedBots = false)
-{
-    g_b_FrameTaskLock = false;
-	g_b_IsFindingSpawnArea = false;
-    g_i_ValidAreaScanIdx = 0;
-	g_i_NearAreaScanIdx = 0;
-	g_i_MaxSpawnCount = 0;
-    g_i_TeleportQueueIndex = 0;
-	g_b_IsLateSpawn = false;
-	g_f_NextRespawnTime = -1.0;
-	g_i_FirstSpawnRetry = 0;
-    h_ArrayList_NearAreas.Clear();
-    h_ArrayList_AvailableInfectedClasses.Clear();
-    h_ArrayList_ValidSpawnPositions.Clear();
-    h_Map_PathFailCache.Clear();
-	if (SpawnCountdown_IsRunning())
-	{
-		SpawnCountdown_Stop();
-	}
-	if (!b_KickInfectedBots)
-		return;
-    for (int i_Client = 1; i_Client <= MaxClients; i_Client++)
-	{
-        if (IsValidInfectedBot(i_Client))
-		{
-            g_i_InfectedStuckCount[i_Client] = 0;
-            if (g_bMapReady && IsClientInGame(i_Client) && !IsClientInKickQueue(i_Client)) {
-                KickClient(i_Client);
-            }
-        }
-        if (!L4D_HasAnySurvivorLeftSafeArea() && IsValidSurvivor(i_Client) && !IsPlayerAlive(i_Client))
-		{
-            L4D_RespawnPlayer(i_Client);
-        }
-    }
-}
-
-// 发起一批刷特：计算补足到数量上限所需的名额，初始化类型池并限制总实体数，然后启动分帧找点。
-void TriggerNewInfectedSpawn()
-{
-    if (!g_bMapReady)
-    {
-        return;
-    }
-    if (!L4D_HasAnySurvivorLeftSafeArea())
-	{
-        g_b_IsLateSpawn = false;
-        return;
-    }
-    g_i_TeleportQueueIndex = 0;
-    h_Map_PathFailCache.Clear();
-	g_b_IsLateSpawn = true;
-	g_i_MaxSpawnCount = g_i_SiLimit - GetCurrentSpecialCount();
-	g_f_SpawnDistance = SPAWN_DIST_DEFAULT;
-	InitAvailableInfectedClasses();
-	int totalCount = GetInGameSurvivorCount() + GetAllInfectedCount() + g_i_MaxSpawnCount;
-	if (totalCount > TOTAL_ENTITY_LIMIT) {
-		int exceed = totalCount - TOTAL_ENTITY_LIMIT;
-		g_i_MaxSpawnCount = g_i_MaxSpawnCount - exceed;
-	}
-
-	if (g_i_MaxSpawnCount > 0 || g_i_TeleportQueueIndex > 0) {
-		h_ArrayList_ValidSpawnPositions.Clear();
-		if(!g_b_FrameTaskLock)
-        {
-            g_b_FrameTaskLock = true;
-            RequestFrame(FindSurvivorNearNavAreas);
-        }
-	}
-	if (SpawnCountdown_IsRunning())
-	{
-		SpawnCountdown_Stop();
-	}
-}
-
-// 根据各类特感的 z_*_limit 与当前数量建立类型池；单人模式、或 l4d_infected_limit 低于阈值时排除 Boomer 和 Spitter。
-stock void InitAvailableInfectedClasses() {
-    h_ArrayList_AvailableInfectedClasses.Clear();
-    bool b_Alonemode = h_Cvar_Alone.BoolValue;    // 新增：实时读
-    // l4d_infected_limit 低于阈值时整局不上 Boomer/Spitter（按配置的刷特上限判断，而非当前存活数）
-    bool b_BlockWeak = (g_i_WeakSiThreshold > 0 && g_i_SiLimit < g_i_WeakSiThreshold);    for (int i = 1; i <= 6; i++) {
-        if (i == 2 || i == 4) {
-            if (b_Alonemode)      // Alone 模式硬禁 boomer/spitter
-                continue;
-            if (b_BlockWeak)      // 刷特上限不足阈值时禁 boomer/spitter
-                continue;
-        }
-        int CurrentCount = GetInfectedCurrentCount(i);
-        int MaxLimit = GetInfectedMaxLimit(i);
-        int ArrayLimit = MaxLimit - CurrentCount;
-        if (ArrayLimit <= 0) continue;
-        for (int a = 1; a <= ArrayLimit; a++) {
-            h_ArrayList_AvailableInfectedClasses.Push(i);
-        }
-    }
-}
-
-// 设置新特感的初始位置并清空卡死计数，随后立即让其进攻生还者。
-stock void InitInfectedSpawnState(int i_Client, float f_SpawnPos[3]) {
-    g_f_InfectedLastPos[i_Client] = f_SpawnPos;
-    TeleportEntity(i_Client, f_SpawnPos, NULL_VECTOR, NULL_VECTOR);
-    //L4D_WarpToValidPositionIfStuck(i_Client);
-    g_i_InfectedStuckCount[i_Client] = 0;
-    //SDKCall(hInfectedAttackSurvivorTeam, i_Client);
-}
-
-// 地图加载时预载六类特感模型，防止首次创建 Bot 时才加载模型。
-stock void PrecacheInfectedModels() {
-    PrecacheModelIfNeed(MODEL_SMOKER);
-    PrecacheModelIfNeed(MODEL_BOOMER);
-    PrecacheModelIfNeed(MODEL_HUNTER);
-    PrecacheModelIfNeed(MODEL_SPITTER);
-    PrecacheModelIfNeed(MODEL_JOCKEY);
-    PrecacheModelIfNeed(MODEL_CHARGER);
-}
-
-stock void PrecacheModelIfNeed(const char[] sModelPath) {
-    if (!IsModelPrecached(sModelPath)) {
-        PrecacheModel(sModelPath, true);
-    }
-}
-
-// 从剩余类型池随机选特感并移除该名额。l4d_infected_limit 低于阈值时跳过 Boomer/Spitter；
-// 从剩余类型池随机选特感并移除该名额；Boomer/Spitter 会额外重抽一次以降低出现率。
-// 池内已无可用名额时回落到 Hunter，保证每批能补满数量。
-stock int SelectRandomInfectedType() {
-    int i_Len = h_ArrayList_AvailableInfectedClasses.Length;
-    if (i_Len <= 0) {
-        return 3;
-    }
-
-    int i_RandomIdx = GetRandomInt(0, i_Len - 1);
-    int i_Type = h_ArrayList_AvailableInfectedClasses.Get(i_RandomIdx);
-    if (i_Type == 2 || i_Type == 4)
-	{
-        i_RandomIdx = GetRandomInt(0, i_Len - 1);
-        i_Type = h_ArrayList_AvailableInfectedClasses.Get(i_RandomIdx);
-    }
-
-    h_ArrayList_AvailableInfectedClasses.Erase(i_RandomIdx);
-    return i_Type;
-}
-
-// 刷点可见性检查：返回 true 表示过近或可被看见，不应在此生成；高处会追加较低射线检测。
-// 同时返回最近生还者及其距离，供后续寻路验证使用。
-stock bool IsSpawnPositionVisible(const float f_TargetPos[3], Address h_NavArea, int &i_ClosestSurvivor, float &f_ClosestDist)
-{
-    if (!IsPositionVisibleToAllAliveSurvivor(f_TargetPos, h_NavArea, i_ClosestSurvivor, f_ClosestDist, true))
-        return false;
-    if (i_ClosestSurvivor == -1) return true;
-
-    float f_SurvivorPos[3];
-    GetClientAbsOrigin(i_ClosestSurvivor, f_SurvivorPos);
-    if (f_TargetPos[2] - f_SurvivorPos[2] < HIGH_SPAWN_HEIGHT)
-        return true;
-
-    return IsPositionVisibleToAllAliveSurvivor(f_TargetPos, h_NavArea, i_ClosestSurvivor, f_ClosestDist, true, CROUCH_SPAWN_Z_OFFSET);
-}
-
-// 计算允许的寻路长度；刷点明显高于生还者时按高差补偿，避免高处可绕行路线被误排除。
-stock float GetSpawnPathDistance(const float f_SpawnPos[3], int i_Survivor, float f_BaseDist)
-{
-    float f_SurvivorPos[3];
-    GetClientAbsOrigin(i_Survivor, f_SurvivorPos);
-    float f_HeightDiff = f_SpawnPos[2] - f_SurvivorPos[2];
-    if (f_HeightDiff < HIGH_SPAWN_HEIGHT) return f_BaseDist;
-
-    float f_Compensation = f_HeightDiff * HIGH_PATH_COMPENSATION_MULT;
-    if (f_Compensation > HIGH_PATH_COMPENSATION_MAX)
-        f_Compensation = HIGH_PATH_COMPENSATION_MAX;
-    return f_BaseDist + f_Compensation;
-}
-
-// 通用可见性检测：遍历存活生还者，记录最近目标，并按需检查最小距离和引擎视线。
-stock bool IsPositionVisibleToAllAliveSurvivor(const float f_TargetPos[3], Address h_NavArea, int &i_ClosestSurvivor, float &f_ClosestDist, bool b_CheckMinDist, float f_ZOffset = SPAWN_Z_OFFSET)
-{
-	i_ClosestSurvivor = -1;
-	f_ClosestDist = 999999.0;
-	float f_SurvivorPos[3], f_CheckPos[3];
-    f_CheckPos = f_TargetPos;
-    f_CheckPos[2] += f_ZOffset;
-    for (int i_Survivor = 1; i_Survivor <= MaxClients; i_Survivor++)
-    {
-        if (IsValidSurvivor(i_Survivor) && IsPlayerAlive(i_Survivor))
-        {
-            GetClientEyePosition(i_Survivor, f_SurvivorPos);
-            float f_CurrDist = GetVectorDistance(f_TargetPos, f_SurvivorPos);
-			if (f_CurrDist < f_ClosestDist)
-			{
-				f_ClosestDist = f_CurrDist;
-				i_ClosestSurvivor = i_Survivor;
-			}
-            if (b_CheckMinDist && f_CurrDist < g_f_SpawnMinDistance)
-                return true;
-			if (L4D2_IsVisibleToPlayer(i_Survivor, TEAM_SURVIVOR, TEAM_INFECTED, h_NavArea, f_CheckPos))
-                return true;
-			TR_TraceRayFilter(f_SurvivorPos, f_CheckPos, MASK_VISIBLE, RayType_EndPoint, TraceFilter_IgnoreInvalid, i_Survivor);
-			if (!TR_DidHit())
-                return true;
-        }
-    }
-	return false;
-}
-
-// 检查特感当前位置是否被任何生还者看到；卡死检测调用，不检查最小距离。
-stock bool IsInfectedVisible(const float f_TargetPos[3], Address h_NavArea)
-{
-	int i_DummyClient;
-	float f_DummyDist;
-	return IsPositionVisibleToAllAliveSurvivor(f_TargetPos, h_NavArea, i_DummyClient, f_DummyDist, false);
-}
-
-stock bool IsPositionStuck(float f_Pos[3])
-{
-	// 四条体对角线：每个角射向对角，方向统一从脚到头
-	for (int i = 0; i < 4; i++)
-	{
-		float fSx = (i & 1) ?  1.0 : -1.0;
-		float fSy = (i & 2) ?  1.0 : -1.0;
-
-		float fStart[3], fEnd[3];
-		fStart[0] = f_Pos[0] + fSx * 20.0;  fEnd[0] = f_Pos[0] - fSx * 20.0;
-		fStart[1] = f_Pos[1] + fSy * 20.0;  fEnd[1] = f_Pos[1] - fSy * 20.0;
-		fStart[2] = f_Pos[2] + 10.0;         fEnd[2] = f_Pos[2] + 70.0;
-
-		if (TraceRayForStuck(fStart, fEnd))
-			return true;
-	}
-	return false;
-}
-// 执行一次只针对 NPC 固体笔刷的射线检测，并返回是否命中。
-stock bool TraceRayForStuck(float f_Start[3], float f_End[3]) {
-    TR_TraceRayFilter(f_Start, f_End, MASK_NPCSOLID_BRUSHONLY, RayType_EndPoint, TraceFilter_IgnoreInvalid);
-    return TR_DidHit();
-}
-
-// 射线过滤器：忽略玩家、无效实体，以及被配置为不阻挡的物理障碍。
-stock bool TraceFilter_IgnoreInvalid(int i_Entity, int i_ContentsMask) {
-    if (i_Entity <= MaxClients || !IsValidEntity(i_Entity)) return false;
-
-    static char s_ClassName[20];
-    GetEntityClassname(i_Entity, s_ClassName, sizeof(s_ClassName));
-    if (strcmp(s_ClassName, "env_physics_blocker") == 0 && !IsValidPhysicsBlocker(i_Entity)) {
-        return false;
-    }
-    return true;
-}
-
-// 排除与已缓存候选点距离过近的新点，避免同一批刷点堆在一起。
-stock bool IsTooCloseToExistingPositions(float f_NewPos[3])
-{
-    if (h_ArrayList_ValidSpawnPositions == null)
-        return false;
-    int i_ExistingCount = h_ArrayList_ValidSpawnPositions.Length;
-    if (i_ExistingCount == 0)
-        return false;
-    float f_ExistingPos[3];
-    for (int i = 0; i < i_ExistingCount; i++)
-    {
-        h_ArrayList_ValidSpawnPositions.GetArray(i, f_ExistingPos, 3);
-        if (GetVectorDistance(f_NewPos, f_ExistingPos) < MIN_SPAWN_POS_DISTANCE)
-            return true;
-    }
-    return false;
-}
-
-stock bool IsValidPhysicsBlocker(int i_Entity) {
-    int i_BlockType = GetEntProp(i_Entity, Prop_Data, "m_nBlockType");
-    return !(i_BlockType == 1 || i_BlockType == 2);
-}
-// 返回地图 Flow 最大且状态有效的生还者，作为本轮刷点搜索的主要目标。
-static int GetFirstValidSurvivor() {
-    int i_Best = -1;
-    float f_BestFlow = -1.0;
-    for (int i = 1; i <= MaxClients; i++) {
-        if (!IsValidSurvivor(i) || !IsPlayerAlive(i)) continue;
-        if (L4D_IsPlayerIncapacitated(i) || L4D_IsPlayerHangingFromLedge(i)) continue;
-        float f_Flow = L4D2Direct_GetFlowDistance(i);
-        if (f_Flow > f_BestFlow) {      // Flow 无效或较低的生还者自动跳过。
-            f_BestFlow = f_Flow;
-            i_Best = i;
-        }
-    }
-    return i_Best;
-}
-
-// 统计当前存活的特感 Bot，用于计算下一批需要补足的数量。
-stock int GetCurrentSpecialCount() {
-    int i_SpecialCount = 0;
-    for (int i_Client = 1; i_Client <= MaxClients; i_Client++) {
-        if (IsClientInGame(i_Client) && IsValidInfectedBot(i_Client) && IsPlayerAlive(i_Client)) {
-            i_SpecialCount++;
-        }
-    }
-    return i_SpecialCount;
-}
-
-// 统计游戏内生还者人数，参与总实体数安全检查。
-stock int GetInGameSurvivorCount() {
-    int count = 0;
-    for (int i_Client = 1; i_Client <= MaxClients; i_Client++) {
-        if (IsClientInGame(i_Client) && IsValidSurvivor(i_Client)) {
-            count++;
-        }
-    }
-    return count;
-}
-
-// 统计全部特感 Bot（含非存活状态），参与总实体数安全检查。
-stock int GetAllInfectedCount() {
-    int count = 0;
-    for (int i_Client = 1; i_Client <= MaxClients; i_Client++) {
-        if (IsClientInGame(i_Client) && IsValidInfectedBot(i_Client)) {
-            count++;
-        }
-    }
-    return count;
-}
-
-// 根据基础间隔和特感数量计算实际复活时间，最短保持 1 秒。
-float GetRespawnInterval()
-{
-    float factor = RESPAWN_DELAY_MULT + float(g_i_SiLimit - 6) * 0.1;
-    if (factor > 1.5)
-        factor = 1.5;
-
-    float f_Interval = g_f_SpawnInterval * factor;
-    return f_Interval < 1.0 ? 1.0 : f_Interval;
-}
-
-
-// 以下四个回调负责把修改后的 ConVar 同步到运行变量；数量和间隔变化会写日志。
-void OnSpawnIntervalChanged(ConVar h_Cvar, const char[] s_OldVal, const char[] s_NewVal)
-{
-    float f_OldInterval = g_f_SpawnInterval;
-    LoadConVarValues();
-    if (f_OldInterval != g_f_SpawnInterval)
-    {
-        LogMessage("[InfectedControl] 特感复活时间变更: 基础%.2f秒 -> %.2f秒; 当前%d特, 实际复活间隔%.2f秒", f_OldInterval, g_f_SpawnInterval, g_i_SiLimit, GetRespawnInterval());
-    }
-}
-
-void OnSiLimitChanged(ConVar h_Cvar, const char[] s_OldVal, const char[] s_NewVal)
-{
-    int i_OldLimit = g_i_SiLimit;
-    g_i_SiLimit = h_Cvar_SiLimit.IntValue;
-    if (i_OldLimit != g_i_SiLimit)
-    {
-        LogMessage("[InfectedControl] 特感数量变更: %d特 -> %d特; 当前实际复活间隔%.2f秒", i_OldLimit, g_i_SiLimit, GetRespawnInterval());
-    }
-}
-void OnSpawnMinDistChanged(ConVar h_Cvar, const char[] s_OldVal, const char[] s_NewVal) { g_f_SpawnMinDistance = h_Cvar_SpawnMinDist.FloatValue; }
-void OnPerfCvarsChanged(ConVar h_Cvar, const char[] s_OldVal, const char[] s_NewVal) { LoadConVarValues(); }
-
-// 集中读取全部配置；性能配置重载时同时恢复动态工作量并清除恢复计时。
-void LoadConVarValues() {
-    g_f_SpawnInterval = h_Cvar_SiInterval.FloatValue;
-    g_i_SiLimit = h_Cvar_SiLimit.IntValue;
-    g_f_SpawnMinDistance = h_Cvar_SpawnMinDist.FloatValue;
-    g_i_MaxProcessPerFrame = h_Cvar_MaxProcessPerFrame.IntValue;
-    g_i_NavAreaScanPerFrame = h_Cvar_NavAreaScanPerFrame.IntValue;
-    g_i_PathBuildPerFrame = h_Cvar_PathBuildPerFrame.IntValue;
-    g_i_DynamicPathBuildPerFrame = g_i_PathBuildPerFrame;
-    g_i_DynamicNavAreaScanPerFrame = g_i_NavAreaScanPerFrame;
-    g_f_SvPressureMs = h_Cvar_SvPressureMs.FloatValue;
-    g_f_SvCriticalMs = h_Cvar_SvCriticalMs.FloatValue;
-    g_f_SvRecoverMs = h_Cvar_SvRecoverMs.FloatValue;
-    g_f_SvRecoverDelay = h_Cvar_SvRecoverDelay.FloatValue;
-    g_f_SvRecoveryStartTime = 0.0;
-    g_i_StuckMaxCount = h_Cvar_StuckMaxCount.IntValue;
-    g_f_SpawnDistMax = h_Cvar_SpawnDistMax.FloatValue;
-    g_i_WeakSiThreshold = h_Cvar_WeakSiThreshold.IntValue;
-}
-
-// 回合开始先清任务，1 秒后再清一次 Bot 和安全区状态，完成开局重置。
-public void OnRoundStart(Event h_Event, const char[] s_Name, bool b_DontBroadcast)
-{
-    ResetPluginStatus();
-    LogMessage("[InfectedControl] 回合开始: %d特, 实际复活间隔%.2f秒 (基础%.2f秒)", g_i_SiLimit, GetRespawnInterval(), g_f_SpawnInterval);
-    CreateTimer(1.0, Timer_ResetSafeRoomState, _, TIMER_FLAG_NO_MAPCHANGE);
-}
-
-public Action Timer_ResetSafeRoomState(Handle h_Timer)
-{
-    ResetPluginStatus(true);
     return Plugin_Stop;
 }
 
-public void OnRoundEnd(Event h_Event, const char[] s_Name, bool b_DontBroadcast)
-{
-    ResetPluginStatus();
+// ============================================================================
+//  配置
+// ============================================================================
+static void RegisterConVars() {
+    // ---- 行为开关 ----
+    cHud = CreateConVar("Hud_Text", "0", "是否开启HUD复活倒计时", CVAR_FLAG, true, 0.0, true, 1.0);
+    cBlood = CreateConVar("ReturnBlood", "0", "是否开启杀特回血2HP", CVAR_FLAG, true, 0.0, true, 1.0);
+    cAlone = CreateConVar("AloneMode", "0", "是否开启单人模式（不发 Boomer/Spitter）", CVAR_FLAG, true, 0.0, true, 1.0);
+    cHunter = CreateConVar("HunterMode", "0", "是否开启 Hunter 模式（只刷 Hunter）", CVAR_FLAG, true, 0.0, true, 1.0);
+
+    // ---- 刷特节奏 ----
+    cLimit = CreateConVar("l4d_infected_limit", "6", "同时存在的特感数量上限", CVAR_FLAG, true, 0.0);
+    cInterval = CreateConVar("versus_special_respawn_interval", "16.0", "刷特基础间隔；6 特时 ×1.5，每少 1 只倍率减 0.1", CVAR_FLAG, true, 0.0);
+
+    // ---- 刷点距离 ----
+    cMinDist = CreateConVar("spawn_min_dist", "250.0", "刷特最近距离（离任何生还者比这还近就不刷）", CVAR_FLAG, true, 0.0);
+    cDistMax = CreateConVar("spawn_dist_max", "1250.0", "搜索半径上限；到顶后半径回到默认 500 并立即整轮重扫", CVAR_FLAG, true, 100.0, true, 5000.0);
+
+    // ---- 性能 ----
+    cProc = CreateConVar("max_process_per_frame", "40", "每帧处理候选刷点数量上限", CVAR_FLAG, true, 1.0, true, 100.0);
+    cScan = CreateConVar("nav_area_scan_per_frame", "1200", "每帧扫描导航区数量上限", CVAR_FLAG, true, 1.0, true, 2000.0);
+    cPath = CreateConVar("path_build_per_frame", "30", "每帧导航寻路次数上限", CVAR_FLAG, true, 1.0, true, 100.0);
+    cPressure = CreateConVar("spawn_sv_pressure_ms", "10.53", "帧耗时超过该值（约 <95FPS）时每帧扫描降到 800 个区、寻路降到 9 次", CVAR_FLAG, true, 1.0, true, 200.0);
+    cCritical = CreateConVar("spawn_sv_critical_ms", "11.11", "帧耗时超过该值（约 <90FPS）时每帧扫描降到 600 个区、寻路降到 3 次", CVAR_FLAG, true, 1.0, true, 200.0);
+    cRecover = CreateConVar("spawn_sv_recover_ms", "10.53", "帧耗时低于该值时开始恢复寻路次数", CVAR_FLAG, true, 1.0, true, 200.0);
+    cRecoverDelay = CreateConVar("spawn_sv_recover_delay", "0.5", "持续低耗时多少秒后恢复配置值", CVAR_FLAG, true, 0.0, true, 60.0);
+
+    // ---- 巡检与职业 ----
+    cStuck = CreateConVar("stuck_max_count", "50", "特感卡住计数上限，超过就踢掉重刷（每次巡检 +5）", CVAR_FLAG, true, 1.0, true, 500.0);
+    cWeak = CreateConVar("si_weak_spawn_threshold", "4", "特感上限低于该值时不刷 Boomer/Spitter（0 = 关闭）", CVAR_FLAG, true, 0.0, true, 16.0);
+
+    // ---- 引擎侧 ----
+    cEngineCheck = CreateConVar("spawn_engine_check", "1", "是否用引擎 IsVisibleToTeam 做可见性判定（生还者可见即拒点）；0 = 跳过引擎可见性判定，只保留距离与空间射线检查", CVAR_FLAG, true, 0.0, true, 1.0);
+
+    // 改了就重读配置
+    cInterval.AddChangeHook(OnIntervalChanged);
+    cLimit.AddChangeHook(OnLimitChanged);
+    cMinDist.AddChangeHook(OnMinDistChanged);
+    cProc.AddChangeHook(OnPerfChanged); cScan.AddChangeHook(OnPerfChanged); cPath.AddChangeHook(OnPerfChanged);
+    cPressure.AddChangeHook(OnPerfChanged); cCritical.AddChangeHook(OnPerfChanged);
+    cRecover.AddChangeHook(OnPerfChanged); cRecoverDelay.AddChangeHook(OnPerfChanged);
+    cStuck.AddChangeHook(OnPerfChanged); cDistMax.AddChangeHook(OnPerfChanged); cWeak.AddChangeHook(OnPerfChanged);
 }
 
-// 特感死亡后安排 Bot 清理；若启用了 ReturnBlood，则给击杀它的生还者恢复 2 HP。
-public void OnPlayerDeath(Event h_Event, const char[] s_Name, bool b_DontBroadcast)
-{
-	int victim = GetClientOfUserId(GetEventInt(h_Event, "userid"));
-	int killer  = GetClientOfUserId(GetEventInt(h_Event, "attacker"));
-	if(IsValidInfectedBot(victim))
-	{
-		g_i_InfectedStuckCount[victim] = -1000;
-		int i_ZombieClass = GetEntProp(victim, Prop_Send, "m_zombieClass");
-		if (i_ZombieClass != 4)
-		{
-			// 补上 NO_MAPCHANGE：换图窗口里踢 fake client 是高危操作
-			CreateTimer(KICK_BOT_DELAY, Timer_KickInfectedBot, GetClientUserId(victim), TIMER_FLAG_NO_MAPCHANGE);
-		}
-		if(IsValidSurvivor(killer))
-		{
-			if(ReturnBlood.BoolValue)
-			{
-				int maxhp = GetEntProp(killer, Prop_Data, "m_iMaxHealth");
-				int targetHealth = GetEntProp(killer, Prop_Send, "m_iHealth");
-				targetHealth += 2;
-				if(targetHealth > maxhp)
-				{
-					targetHealth = maxhp;
-				}
-				if(!L4D_IsPlayerIncapacitated(killer))
-				{
-					SetEntProp(killer, Prop_Send, "m_iHealth", targetHealth);
-				}
-			}
-		}
-	}
+static void HookGameEvents() {
+    HookEvent("player_death", OnPlayerDeath, EventHookMode_PostNoCopy);
+    HookEvent("round_start", OnRoundStart, EventHookMode_PostNoCopy);
+    HookEvent("finale_win", OnRoundEnd, EventHookMode_PostNoCopy);
+    HookEvent("map_transition", OnRoundEnd, EventHookMode_PostNoCopy);
+    HookEvent("mission_lost", OnRoundEnd, EventHookMode_PostNoCopy);
 }
 
-// 延迟踢除死亡特感 Bot；通过 UserId 找客户端，避免计时期间槽位复用误踢其他玩家。
-public Action Timer_KickInfectedBot(Handle h_Timer, int i_UserId) {
-	int i_Client = GetClientOfUserId(i_UserId);
-	if (!g_bMapReady)
-	{
-		return Plugin_Stop;
-	}
-	if (i_Client > 0 && IsClientInGame(i_Client) && !IsClientInKickQueue(i_Client) && IsFakeClient(i_Client)) {
-		g_i_InfectedStuckCount[i_Client] = -1000;
-		KickClient(i_Client);
-	}
-	return Plugin_Continue;
-}
-
-// 以下函数封装特感控制状态、有效 Bot/客户端/生还者判断，以及各类特感数量查询。
-stock bool IsInfectedPinningSomeone(int i_Client) {
-    if (!IsValidInfectedBot(i_Client)) return false;
-    return GetEntPropEnt(i_Client, Prop_Send, "m_tongueVictim") > 0
-        || GetEntPropEnt(i_Client, Prop_Send, "m_jockeyVictim") > 0
-        || GetEntPropEnt(i_Client, Prop_Send, "m_pounceVictim") > 0
-        || GetEntPropEnt(i_Client, Prop_Send, "m_pummelVictim") > 0
-        || GetEntPropEnt(i_Client, Prop_Send, "m_carryVictim") > 0;
-}
-
-stock bool IsValidInfectedBot(int i_Client) {
-    if (i_Client <= 0 || i_Client > MaxClients || !IsClientInGame(i_Client) || !IsFakeClient(i_Client)) {
-        return false;
+static void OnIntervalChanged(ConVar c, const char[] o, const char[] n) {
+    float old = g_fInterval;
+    LoadCvars();
+    if (old != g_fInterval) {
+        LogMessage("[InfectedControl] 复活时间变更: 基础%.2f -> %.2f 秒; 当前 %d 特, 实际间隔 %.2f 秒",
+                   old, g_fInterval, g_iLimit, RespawnDelay());
     }
-    int i_ZombieClass = GetEntProp(i_Client, Prop_Send, "m_zombieClass");
-    return GetClientTeam(i_Client) == TEAM_INFECTED && i_ZombieClass >= 1 && i_ZombieClass <= 6;
 }
 
-stock bool IsValidClient(int i_Client, bool b_CheckReplay = false) {
-    if (i_Client <= 0 || i_Client > MaxClients || !IsClientInGame(i_Client)) return false;
-    return b_CheckReplay ? (!IsClientSourceTV(i_Client) && !IsClientReplay(i_Client)) : true;
+static void OnLimitChanged(ConVar c, const char[] o, const char[] n) {
+    int old = g_iLimit;
+    g_iLimit = cLimit.IntValue;
+    if (old != g_iLimit) {
+        LogMessage("[InfectedControl] 特感数量变更: %d -> %d 特; 实际间隔 %.2f 秒",
+                   old, g_iLimit, RespawnDelay());
+    }
 }
 
-stock int GetInfectedMaxLimit(int i_Class) {
-    char s_CvarName[24];
-    Format(s_CvarName, sizeof(s_CvarName), "z_%s_limit", g_sz_InfectedNames[i_Class]);
-    ConVar h_Cvar = FindConVar(s_CvarName);
-    return (h_Cvar != null) ? h_Cvar.IntValue : 0;
+static void OnMinDistChanged(ConVar c, const char[] o, const char[] n) { g_fMinDist = cMinDist.FloatValue; }
+static void OnPerfChanged(ConVar c, const char[] o, const char[] n) { LoadCvars(); }
+
+// 把所有 cvar 读进全局变量（性能相关的同时重置降载基准）
+static void LoadCvars() {
+    g_fInterval = cInterval.FloatValue; g_iLimit = cLimit.IntValue; g_fMinDist = cMinDist.FloatValue;
+    g_iProc = cProc.IntValue; g_iScan = cScan.IntValue; g_iPath = cPath.IntValue;
+    g_iDynPath = g_iPath; g_iDynScan = g_iScan;
+    g_fPressure = cPressure.FloatValue; g_fCritical = cCritical.FloatValue;
+    g_fRecover = cRecover.FloatValue; g_fRecoverDelay = cRecoverDelay.FloatValue;
+    g_fRecoverStart = 0.0;
+    g_iStuckMax = cStuck.IntValue; g_fDistMax = cDistMax.FloatValue; g_iWeakLimit = cWeak.IntValue;
 }
 
-stock int GetInfectedCurrentCount(int i_Class) {
-    int i_Count = 0;
+// ============================================================================
+//  导航区收集
+// ============================================================================
+
+// 等导航区可用（最多重试 3 次），拿到后再等 2 秒过滤掉不可刷区域
+public Action Timer_InitAreas(Handle t) {
+    hAllAreas.Clear();
+    L4D_GetAllNavAreas(hAllAreas);
+    if (!hAllAreas.Length) {
+        if (++g_iAreaRetry <= 3) CreateTimer(1.0, Timer_InitAreas, _, TIMER_FLAG_NO_MAPCHANGE);
+        else LogError("[InfectedControl] 导航区列表为空，本图特感刷点不可用");
+        return Plugin_Stop;
+    }
+    g_bReady = true; g_iAreaRetry = 0;
+    CreateTimer(2.0, Timer_FilterAreas, _, TIMER_FLAG_NO_MAPCHANGE);
+    return Plugin_Stop;
+}
+
+// 过滤不可刷的导航区：空指针 / AVOID 属性 / 检查点禁刷 / 电梯区
+public Action Timer_FilterAreas(Handle t) {
+    if (!g_bReady) return Plugin_Stop;
+    for (int i = hAllAreas.Length - 1; i >= 0; i--) {
+        Address area = hAllAreas.Get(i);
+        if (area == Address_Null
+            || (L4D_GetNavArea_AttributeFlags(area) & NAV_BASE_AVOID)
+            || (L4D_GetNavArea_SpawnAttributes(area) & NAV_SPAWN_CHECKPOINT)
+            || L4D_NavArea_GetElevator(area) > 0) hAllAreas.Erase(i);
+    }
+    return Plugin_Stop;
+}
+
+// ============================================================================
+//  刷点流水线
+// ============================================================================
+
+// 第一个生还者离开安全区：立刻准备开第一波
+public Action L4D_OnFirstSurvivorLeftSafeArea(int client) {
+    g_fNextSpawn = -1.0;
+    CountdownStop();
+    g_iRetry = 0;
+    CreateTimer(0.0, Timer_FirstSpawn, _, TIMER_FLAG_NO_MAPCHANGE);
+    return Plugin_Continue;
+}
+
+// 等“确实有生还者在安全区外”（最多等 1 秒），然后开第一波
+public Action Timer_FirstSpawn(Handle t) {
+    if (!g_bReady) return Plugin_Stop;
+    if (!L4D_HasAnySurvivorLeftSafeArea()) {
+        if (++g_iRetry <= 10) CreateTimer(0.1, Timer_FirstSpawn, _, TIMER_FLAG_NO_MAPCHANGE);
+        else g_fNextSpawn = GetGameTime();
+        return Plugin_Stop;
+    }
+    g_iRetry = 0;
+    // 这一拍开不起来（上一波还在收尾）就挂给 Timer_Tick 一秒后重试，别把第一波丢掉
+    if (!StartWave()) g_fNextSpawn = GetGameTime() + 1.0;
+    return Plugin_Stop;
+}
+
+// 开一波：算名额、重建职业池，然后开始全图收集候选区域。
+// 名额 = 上限 − 场上存活，只在开波这一刻算一次；之后只由“刷出一只”减 1。
+// 返回值：true = 这一拍已经处理掉了（开起波 / 场上已满转进倒计时）；
+//         false = 这一拍被上一波或安全区挡回来了，调用方必须稍后重试，不能把排程丢掉。
+static bool StartWave() {
+    if (!g_bReady) return false;
+    // 本波还在跑 / 还在扫点 / 还在筛点：这一拍开不了新波
+    if (g_bWaveActive || g_bFinding || g_bTask) return false;
+    if (!L4D_HasAnySurvivorLeftSafeArea()) { g_bLate = false; return false; }
+
+    g_bLate = false;
+    g_iRequeue = 0;
+    g_iMaxSpawn = g_iLimit - CountSpecials();
+    g_fDist = DIST_DEFAULT;
+    hBatch.Clear();       // 新的一波重新计算同波间距
+    hPathFail.Clear();    // 新的一波重新试寻路
+    BuildPool();
+
+    if (g_iMaxSpawn > 0) {
+        g_bWaveActive = true;
+        hValid.Clear();
+        if (!g_bTask) { g_bTask = true; RequestFrame(ScanAreas); }
+    } else {
+        g_bLate = true;   // 开波时场上已经满了：本波没名额，直接进下一波倒计时
+    }
+    CountdownStop();      // 倒计时面板必须无条件收掉，不然到点跑完的 0 会一直挂在屏幕上
+    return true;
+}
+
+// 全图分帧扫描：把“领头生还者 g_fDist 内 / 其他生还者 SURV_DIST 内”的区域收进 hNear。
+// 每帧最多处理 g_iDynScan 个区域，扫完把游标归零后交给 BeginFilter。
+void ScanAreas() {
+    if (!g_bReady) { g_bTask = false; g_bFinding = false; return; }
+    RefreshSurvs();
+    if (!g_iAreaIdx) hNear.Clear();   // 新一轮扫描的第一帧才清空，后续帧往同一个列表里续
+
+    int target = LeadSurvivor();
+    int surv[MAX_CLIENTS], n = 0;
     for (int i = 1; i <= MaxClients; i++) {
-        if (IsClientConnected(i) && IsClientInGame(i) && GetClientTeam(i) == TEAM_INFECTED && GetEntProp(i, Prop_Send, "m_zombieClass") == i_Class) {
-            i_Count++;
+        if (g_bAlive[i] && !IsPinned(i)) surv[n++] = i;   // 正在控人的生还者不参与收集
+    }
+
+    int processed = 0;
+    float pos[3];
+    while (g_iAreaIdx < hAllAreas.Length && processed < g_iDynScan) {
+        Address area = hAllAreas.Get(g_iAreaIdx);
+        if (area == Address_Null) { g_iAreaIdx++; processed++; continue; }
+        L4D_GetNavAreaCenter(area, pos);
+        for (int k = 0; k < n; k++) {
+            int s = surv[k];
+            float limit = (s == target) ? g_fDist : SURV_DIST;
+            if (GetVectorDistance(pos, g_fOrigin[s]) < limit) { hNear.Push(area); break; }
+        }
+        g_iAreaIdx++; processed++;
+    }
+
+    if (g_iAreaIdx >= hAllAreas.Length) { g_iAreaIdx = 0; g_bTask = false; RequestFrame(BeginFilter); }
+    else RequestFrame(ScanAreas);
+}
+
+// 进入筛点阶段：候选清空、游标归零，由 OnGameFrame 逐帧处理 hNear
+void BeginFilter() {
+    if (!g_bReady) return;
+    g_iValidIdx = 0; g_bFinding = true; hValid.Clear();
+}
+
+// 停止筛点：游标归零并丢掉候选（下一轮重新扫）
+static void StopFilter() { g_bFinding = false; g_iValidIdx = 0; hValid.Clear(); }
+
+// 每帧筛点：在 hNear 里给区域取随机点，太近 / 被看见 / 目标状态不对的丢掉，
+// 剩下的建寻路，寻路通得才压进 hValid。每帧受 g_iProc（候选数）和 g_iDynPath（寻路次数）限制。
+public void OnGameFrame() {
+    if (!g_bReady) return;
+    UpdatePressure();
+    SpecialsAttack();       // 在场特感每帧主动压向生还者
+    if (!g_bFinding) return;
+    RefreshSurvs();
+
+    int processed = 0, paths = 0, len = hNear.Length;
+    float pos[3], f_AreaSize[3];
+    // 每帧随机二选一寻路预算：搜索半径上限 g_fDistMax，或 当前搜索半径 + 模糊区间。
+    // 上限档给绕路点位更多通过机会，近档保留原有的距离约束。
+    float base = (GetRandomInt(1, 2) == 1) ? g_fDistMax : (g_fDist + NAV_RANGE);
+
+    while (g_iValidIdx < len && processed < g_iProc) {
+        Address area = hNear.Get(g_iValidIdx);
+        if (area == Address_Null) { g_iValidIdx++; processed++; continue; }
+
+        // 在导航区中心 ± 半尺寸内随机取一个点，抬高半个区高 +10，避免贴在区底
+        L4D_GetNavAreaCenter(area, pos);
+        L4D_GetNavAreaSize(area, f_AreaSize);
+        pos[0] = GetRandomFloat(pos[0] - f_AreaSize[0] * 0.5, pos[0] + f_AreaSize[0] * 0.5);
+        pos[1] = GetRandomFloat(pos[1] - f_AreaSize[1] * 0.5, pos[1] + f_AreaSize[1] * 0.5);
+        pos[2] = pos[2] + (f_AreaSize[2] < 0.0 ? -f_AreaSize[2] : f_AreaSize[2]) * 0.5 + 10.0;
+
+        int closest; float cdist;
+        bool vis = IsSpawnVisible(pos, closest, cdist);
+        // 丢点：会被看到（含贴脸）/ 找不到最近生还者 / 生还者挂边或倒地或被控 / 本帧寻路配额用完
+        if (vis || closest == -1
+            || L4D_IsPlayerHangingFromLedge(closest)
+            || L4D_IsPlayerIncapacitated(closest)
+            || IsPinned(closest)
+            || paths >= g_iDynPath) {
+            g_iValidIdx++; processed++;
+            continue;
+        }
+
+        // 高处点位绕路更长：按高差额外放宽寻路预算
+        float pathDist = PathDist(pos, closest, base);
+        // paths 只统计真正调用了 NavAreaBuildPath 的次数，命中失败缓存不占本帧寻路配额
+        bool found = IsPathReachable(area, g_fOrigin[closest], pathDist, paths);
+        // 寻路通过后再做候选间距过滤，进缓存的点才足够分散
+        if (found && !IsTooCloseToExistingPositions(pos))
+            hValid.PushArray(pos, 3);
+
+        g_iValidIdx++; processed++;
+    }
+
+    if (g_iValidIdx >= len) {
+        if (g_iMaxSpawn > 0 || g_iRequeue > 0) RequestFrame(DoSpawn);
+        g_bFinding = false;
+    }
+}
+
+// 刷特：从 hValid 加权随机抽点（见 TakePos），先过引擎终审、再过两条体对角线空间判定，通过就建人传送。
+// 名额（g_iMaxSpawn）由“刷出一只”减 1；补位名额（g_iRequeue）优先消耗，不占名额。
+public void DoSpawn() {
+    if (!g_bReady || g_iMaxSpawn + g_iRequeue <= 0) return;
+    RefreshSurvs();
+    bool capBlocked = false;
+    // 开场数一次场上人数，之后用“基数 + 本次已建数”判满员。
+    // 不能每圈重新 CountSpecials()：同一帧里刚建出来的 bot 常常还没被算进去，
+    // 那样会一圈一圈判“没满”，把攒下的补位名额一口气全倒出去。
+    int baseCount = CountSpecials();
+    int spawnedNow = 0;
+
+    while (hValid.Length > 0 && g_iMaxSpawn + g_iRequeue > 0) {
+        // 硬顶：场上是满的就一个都不刷，名额和补位一起清零，本波收工
+        if (baseCount + spawnedNow >= g_iLimit) {
+            capBlocked = true;
+            break;
+        }
+        float pos[3];
+        if (!TakePos(pos)) break;   // 候选点用完
+        int z = cHunter.BoolValue ? Z_HUNTER : PickClass();
+
+        // 引擎终审：IsVisibleToTeam，被生还者看见就扔掉
+        if (!CanSpawnAt(pos)) {
+            // 高处补偿：候选点比最近存活生还者高 > HIGH_VIS_HEIGHT 时，
+            // 允许再用 +33 低取样终审一次（被矮掩体挡住就放行）
+            if (!(HeightAboveClosestSurvivor(pos) > HIGH_VIS_HEIGHT && CanSpawnAt(pos, ENGINE_SCREEN_VIS_Z))) {
+                if (!cHunter.BoolValue) hPool.Push(z);   // 职业退回袋子，别把名额吃掉
+                continue;
+            }
+        }
+        // 两条体对角线空间判定：放不下特感（卡进几何 / 屋顶太矮）就扔掉
+        if (IsStuckPos(pos)) {
+            if (!cHunter.BoolValue) hPool.Push(z);
+            continue;
+        }
+        int bot = CreateInfected(z);
+        if (bot == -1 || !IsClientInGame(bot)) {
+            if (!cHunter.BoolValue) hPool.Push(z);   // 建人失败也别吃掉这个职业
+            continue;
+        }
+
+        if (g_iRequeue > 0) g_iRequeue--;
+        else if (g_iMaxSpawn > 0) g_iMaxSpawn--;
+
+        g_fLastPos[bot] = pos;                             // 记录出生点，巡检判定卡死用
+        TeleportEntity(bot, pos, NULL_VECTOR, NULL_VECTOR);
+        L4D_WarpToValidPositionIfStuck(bot);               // 落地后若卡在几何里，引擎会挪到合法位置
+        g_iStuck[bot] = 0;
+        g_iSpawnSeq[bot] = ++g_iSeq;                       // 记刷出顺序，超额回收从最早的开始踢
+        RememberSpawnPosition(pos);                        // 记入本波已刷点与近期历史
+        spawnedNow++;
+    }
+
+    if (g_iMaxSpawn + g_iRequeue > 0) {
+        if (capBlocked) {
+            // 满员：待复活数量全部归 0，本波收工，进下波倒计时
+            g_iMaxSpawn = 0; g_iRequeue = 0;
+            g_bWaveActive = false;
+            g_bLate = true;
+        } else {
+            ExpandAndRetry();   // 名额没刷完：扩大半径继续找
+        }
+    } else {
+        g_bWaveActive = false;   // 名额减到 0：本波结束
+        g_bLate = true;          // Timer_Tick 看到这个标记才起下一波倒计时
+    }
+}
+
+// 名额没刷完：半径 +DIST_STEP 再扫一轮；到顶则名额一个不动、半径回 DIST_DEFAULT，
+// 立即整轮重扫（本波寻路失败缓存仍有效，不会重复做注定失败的寻路）。
+static void ExpandAndRetry() {
+    StopFilter();
+    if (g_fDist >= g_fDistMax) g_fDist = DIST_DEFAULT;
+    else g_fDist += DIST_STEP;
+    BeginFilter();
+    if (!g_bTask) { g_bTask = true; RequestFrame(ScanAreas); }
+}
+
+// 整轮重扫的公共入口：有候选点直接刷，没有就从 DIST_DEFAULT 重新扫全图
+static void RetryFillScan() {
+    if (g_iMaxSpawn + g_iRequeue > 0 && !g_bTask && !g_bFinding) {
+        if (hValid.Length > 0) RequestFrame(DoSpawn);
+        else {
+            g_fDist = DIST_DEFAULT;
+            g_bTask = true; RequestFrame(ScanAreas);
         }
     }
-    return i_Count;
 }
 
-stock bool IsValidSurvivor(int i_Client) {
-    return IsValidClient(i_Client) && GetClientTeam(i_Client) == TEAM_SURVIVOR;
+// 候选点相对最近存活生还者的高度差；没有存活生还者时返回 0
+static float HeightAboveClosestSurvivor(const float pos[3]) {
+    float bestDist = 999999.0, diff = 0.0;
+    for (int i = 1; i <= MaxClients; i++) {
+        if (!g_bAlive[i]) continue;
+        float d = GetVectorDistance(pos, g_fOrigin[i]);
+        if (d < bestDist) {
+            bestDist = d;
+            diff = pos[2] - g_fOrigin[i][2];
+        }
+    }
+    return diff;
 }
 
-// 根据类型名调用对应 NextBot 创建函数，设置模型、队伍和实体状态，再正式生成并激活。
-int CreateInfected(const char[] zomb) {
-    // 地图未就绪或仍在换图窗口时不要创建 bot，引擎侧创建 NextBot 很容易崩
-    if (!g_bMapReady || !L4D_HasAnySurvivorLeftSafeArea())
-    {
-        return -1;
+// 取点：同波优先分散 + 近期/高度加权随机抽一个候选点，抽中后立刻移出列表
+static bool TakePos(float pos[3]) {
+    int len = hValid.Length;
+    if (!len) return false;
+
+    // 只要还有离本波已刷点 >= BATCH_SPAWN_SEPARATION 的候选，就只在这些候选里抽；
+    // 全部候选都离已刷点太近时，退回全量候选，避免把候选卡死。
+    bool requireSeparation = false;
+    float p[3];
+    for (int i = 0; i < len; i++) {
+        hValid.GetArray(i, p, 3);
+        if (IsAwayFromCurrentBatch(p)) { requireSeparation = true; break; }
     }
 
-    Handle hCreateBot = null;
-    char s_BotName[16], s_Model[64];
-    if (StrEqual(zomb, "smoker", false)) {
-        hCreateBot = hCreateSmoker;
-        strcopy(s_BotName, sizeof(s_BotName), "Smoker");
-        strcopy(s_Model, sizeof(s_Model), MODEL_SMOKER);
-    } else if (StrEqual(zomb, "boomer", false)) {
-        hCreateBot = hCreateBoomer;
-        strcopy(s_BotName, sizeof(s_BotName), "Boomer");
-        strcopy(s_Model, sizeof(s_Model), MODEL_BOOMER);
-    } else if (StrEqual(zomb, "hunter", false)) {
-        hCreateBot = hCreateHunter;
-        strcopy(s_BotName, sizeof(s_BotName), "Hunter");
-        strcopy(s_Model, sizeof(s_Model), MODEL_HUNTER);
-    } else if (StrEqual(zomb, "spitter", false)) {
-        hCreateBot = hCreateSpitter;
-        strcopy(s_BotName, sizeof(s_BotName), "Spitter");
-        strcopy(s_Model, sizeof(s_Model), MODEL_SPITTER);
-    } else if (StrEqual(zomb, "jockey", false)) {
-        hCreateBot = hCreateJockey;
-        strcopy(s_BotName, sizeof(s_BotName), "Jockey");
-        strcopy(s_Model, sizeof(s_Model), MODEL_JOCKEY);
-    } else if (StrEqual(zomb, "charger", false)) {
-        hCreateBot = hCreateCharger;
-        strcopy(s_BotName, sizeof(s_BotName), "Charger");
-        strcopy(s_Model, sizeof(s_Model), MODEL_CHARGER);
+    // 计算权重总和：高度低的点位降权，离近期刷点近的重复点位降权
+    float totalWeight = 0.0;
+    for (int i = 0; i < len; i++) {
+        hValid.GetArray(i, p, 3);
+        if (requireSeparation && !IsAwayFromCurrentBatch(p)) continue;
+        totalWeight += SpawnWeight(p);
+    }
+    if (totalWeight <= 0.0) return false;
+
+    // 按权重随机抽：随机值依次减去每个候选点的权重，先减到 <=0 的即中选
+    float r = GetRandomFloat(0.0, totalWeight);
+    int idx = -1, lastAllowed = -1;
+    for (int i = 0; i < len; i++) {
+        hValid.GetArray(i, p, 3);
+        if (requireSeparation && !IsAwayFromCurrentBatch(p)) continue;
+        lastAllowed = i;
+        r -= SpawnWeight(p);
+        if (r <= 0.0) { idx = i; break; }
+    }
+    if (idx == -1) idx = lastAllowed;   // 浮点误差兜底
+    if (idx == -1) return false;
+
+    hValid.GetArray(idx, pos, 3);
+    hValid.Erase(idx);
+    return true;
+}
+
+// 该候选点是否离本波已刷出的特感都有足够间距
+static bool IsAwayFromCurrentBatch(const float pos[3]) {
+    int len = hBatch.Length;
+    float spawned[3];
+    for (int i = 0; i < len; i++) {
+        hBatch.GetArray(i, spawned, 3);
+        if (GetVectorDistance(pos, spawned) < BATCH_SPAWN_SEPARATION) return false;
+    }
+    return true;
+}
+
+// 候选点权重：距离最近生还者越低越降权（避免总刷到低层/地下），
+// 离近期刷点小于 RECENT_SPAWN_RADIUS 的点位也降权（避免反复刷同一片位置）。
+static float SpawnWeight(const float pos[3]) {
+    float weight = 1.0;
+
+    // 高度权重：以距离最近的在世生还者为参照，越低权重越小
+    float closestDist = 999999.0, closestZ = pos[2];
+    for (int i = 1; i <= MaxClients; i++) {
+        if (!g_bAlive[i]) continue;
+        float d = GetVectorDistance(pos, g_fOrigin[i]);
+        if (d < closestDist) { closestDist = d; closestZ = g_fOrigin[i][2]; }
+    }
+    float heightDiff = pos[2] - closestZ;
+    if (heightDiff < VERY_LOW_SPAWN_HEIGHT) weight = VERY_LOW_SPAWN_WEIGHT;
+    else if (heightDiff < LOW_SPAWN_HEIGHT) weight = LOW_SPAWN_WEIGHT;
+
+    // 近期刷点权重：靠近任一近期刷点就乘一个很小的倍率
+    int len = hRecent.Length;
+    float recent[3];
+    for (int i = 0; i < len; i++) {
+        hRecent.GetArray(i, recent, 3);
+        if (GetVectorDistance(pos, recent) < RECENT_SPAWN_RADIUS) {
+            weight *= RECENT_SPAWN_WEIGHT;
+            break;
+        }
+    }
+    return weight;
+}
+
+// 记录一个成功刷出的点位：进入本波列表，同时进入近期历史（超长丢掉最旧的）
+static void RememberSpawnPosition(const float pos[3]) {
+    hBatch.PushArray(pos, 3);
+    hRecent.PushArray(pos, 3);
+    if (hRecent.Length > RECENT_SPAWN_MAX) hRecent.Erase(0);
+}
+
+// ============================================================================
+//  职业袋与建人
+// ============================================================================
+
+// 按各职业 z_*_limit 装袋子：场上已有几只就少放几个。
+// AloneMode 或特感上限低于 si_weak_spawn_threshold 时不放 Boomer/Spitter。
+static void BuildPool() {
+    hPool.Clear();
+    bool alone = cAlone.BoolValue;
+    bool blockWeak = (g_iWeakLimit > 0 && g_iLimit < g_iWeakLimit);
+
+    // 统计场上各职业已有数量（真人特感与 Bot 都算）
+    int counts[Z_COUNT] = {0, 0, 0, 0, 0, 0, 0};
+    for (int i = 1; i <= MaxClients; i++) {
+        if (!IsClientInGame(i) || GetClientTeam(i) != TEAM_INFECTED) continue;
+        int z = GetEntProp(i, Prop_Send, "m_zombieClass");
+        if (z >= Z_SMOKER && z <= Z_CHARGER) counts[z]++;
     }
 
-    if (hCreateBot == null)
-    {
-        return -1;
+    for (int z = Z_SMOKER; z <= Z_CHARGER; z++) {
+        if ((z == Z_BOOMER || z == Z_SPITTER) && (alone || blockWeak)) continue;
+        int n = ClassLimit(z) - counts[z];
+        for (int a = 0; a < n; a++) hPool.Push(z);
     }
+}
 
-    int bot = SDKCall(hCreateBot, s_BotName);
-    if (!IsValidClient(bot))
-    {
-        return bot;
+// 从袋子里摸一个职业：摸到 Boomer/Spitter 再摸一次（相当于降低这两种出现率）；袋子空就退回 Hunter
+static int PickClass() {
+    int len = hPool.Length;
+    if (len <= 0) return Z_HUNTER;
+    int idx = GetRandomInt(0, len - 1);
+    int z = hPool.Get(idx);
+    if (z == Z_BOOMER || z == Z_SPITTER) {
+        idx = GetRandomInt(0, len - 1);
+        z = hPool.Get(idx);
     }
+    hPool.Erase(idx);
+    return z;
+}
 
-    SetEntityModel(bot, s_Model);
+// z_<职业>_limit 的当前值（引擎 cvar，取不到按 0 算）；句柄缓存，只 Find 一次
+static int ClassLimit(int z) {
+    static ConVar limit[Z_COUNT];
+    if (!limit[z]) {
+        char name[24];
+        Format(name, sizeof name, "z_%s_limit", zNames[z]);
+        limit[z] = FindConVar(name);
+    }
+    return limit[z] ? limit[z].IntValue : 0;
+}
+
+// 建一只特感 Bot：先调引擎的 NextBotCreatePlayerBot<职业> 建出客户端，再把模型 / 阵营 / 状态摆正
+int CreateInfected(int z) {
+    if (!g_bReady || !L4D_HasAnySurvivorLeftSafeArea() || z < Z_SMOKER || z > Z_CHARGER || !hCreateBot[z]) return -1;
+
+    int bot = SDKCall(hCreateBot[z], zBotNames[z]);
+    if (bot <= 0 || bot > MaxClients || !IsClientInGame(bot)) return bot;
+
+    // 模型 / 阵营
+    SetEntityModel(bot, zModels[z]);
     ChangeClientTeam(bot, TEAM_INFECTED);
-    SetEntProp(bot, Prop_Send, "m_usSolidFlags", BOT_SOLID_FLAGS);
-    SetEntProp(bot, Prop_Send, "movetype", BOT_MOVETYPE_WALK);
+    // 碰撞 / 移动类型 / 死亡状态 / 观察者与玩家状态 / 特感状态：全部复位成“活着的可操作 bot”
+    SetEntProp(bot, Prop_Send, "m_usSolidFlags", 16);
+    SetEntProp(bot, Prop_Send, "movetype", 2);
     SetEntProp(bot, Prop_Send, "deadflag", 0);
     SetEntProp(bot, Prop_Send, "m_lifeState", 1);
     SetEntProp(bot, Prop_Send, "m_iObserverMode", 0);
@@ -1307,173 +784,491 @@ int CreateInfected(const char[] zomb) {
     return bot;
 }
 
-// ===== 引擎 SDK 调用初始化 =====
-// 加载 gamedata 文件，并准备创建六类特感及主动进攻所需的函数地址。
-void GetGamedata() {
-    char filePath[PLATFORM_MAX_PATH];
-    BuildPath(Path_SM, filePath, sizeof(filePath), "gamedata/%s.txt", GAMEDATA);
-    if (FileExists(filePath)) {
-        hConf = LoadGameConfigFile(GAMEDATA);
+// 预缓存六种特感模型（已缓存则跳过）
+static void PrecacheModels() {
+    for (int z = Z_SMOKER; z <= Z_CHARGER; z++) {
+        if (!IsModelPrecached(zModels[z])) PrecacheModel(zModels[z], true);
     }
+}
+
+// ============================================================================
+//  巡检：复活节奏 + 卡死处理
+// ============================================================================
+
+// 每 0.5 秒一次，做四件事：
+//   1) 场上有超上限的特感就回收最旧的；
+//   2) 本波结束 / 倒计时到点 → 起倒计时或开下一波；
+//   3) 逐只特感巡检：顺手拆门；看不见或长时间没挪窝就累加卡死计数，超限就踢掉并补位；
+//   4) 流水线静默兜底：任何一环掉线都重新接上，避免整局不再刷特感。
+public Action Timer_Tick(Handle t) {
+    if (!g_bReady) return Plugin_Continue;
+    RefreshSurvs();
+    EnforceSpecialCap();
+
+    // 本波结束：名额发完了才起倒计时；名额还挂着说明本波没跑完，撤掉标记继续扫
+    if (g_bLate && g_fNextSpawn < 0.0) {
+        if (g_iMaxSpawn > 0) {
+            g_bLate = false;
+        } else {
+            hPool.Clear();
+            CountdownStop();
+            float wait = RespawnDelay();
+            if (cHud.BoolValue) CountdownStart(wait);
+            g_fNextSpawn = GetGameTime() + wait;
+            g_bLate = false;
+        }
+    }
+
+    // 逐只特感巡检
+    for (int i = 1; i <= MaxClients; i++) {
+        if (!IsInfBot(i) || !IsPlayerAlive(i) || IsPinning(i)) { g_iStuck[i] = 0; continue; }
+
+        float pos[3];
+        GetClientAbsOrigin(i, pos);
+
+        // 顺手把挡路的门拆掉，减少“刷出来就卡在门后”的情况
+        int door = L4D_FindEntityByClassnameNearest("prop_door_rotating", pos, DOOR_DIST);
+        if (door > 0) SDKHooks_TakeDamage(door, i, i, DOOR_DMG, DOOR_DMG_TYPE, _, pos);
+
+        // 生还者看不见它，或离出生点位移还不到 STUCK_MOVE：都算“疑似卡死”
+        if (!IsSeenByTeam(pos) || GetVectorDistance(g_fLastPos[i], pos) < STUCK_MOVE) {
+            HandleStuck(i);
+            L4D_WarpToValidPositionIfStuck(i);
+        } else {
+            g_iStuck[i] = 0;
+        }
+    }
+
+    // 倒计时到点：开下一波。StartWave 有可能被“上一波还在扫点/筛点”挡回来，
+    // 这时必须挂回去一秒后重试；以前这里把队列直接丢掉，就再没人排下一波，HUD 也永远停在 0。
+    if (g_fNextSpawn >= 0.0 && GetGameTime() >= g_fNextSpawn) {
+        g_fNextSpawn = -1.0;
+        if (!StartWave()) g_fNextSpawn = GetGameTime() + 1.0;
+    }
+
+    // 兜底：流水线彻底静默（没扫点、没筛点、没排队开波、没在等倒计时）时把它重新接上，
+    // 免得任何一拍被占用错过之后，整局变成“永远刷不出特感”。
+    if (!g_bTask && !g_bFinding && g_fNextSpawn < 0.0 && !g_bLate) {
+        if (g_iMaxSpawn + g_iRequeue <= 0) g_bWaveActive = false;   // 名额都发完了，本波就该算结束
+        if (L4D_HasAnySurvivorLeftSafeArea()) {
+            if (g_iMaxSpawn + g_iRequeue > 0) RetryFillScan();   // 名额没发完：立即重扫
+            else g_bLate = true;                                  // 本波收工：重新起倒计时
+        }
+    }
+    return Plugin_Continue;
+}
+
+// 疑似卡死就累加计数；超过 stuck_max_count 就踢掉，并把该职业退回袋子、补位名额 +1，
+// 同时把搜索半径重置回默认值，下一轮从近距离重新找点。
+static void HandleStuck(int i) {
+    if (g_iStuck[i] > g_iStuckMax) {
+        g_fDist = DIST_DEFAULT;
+        g_iStuck[i] = -1000;   // 标记已处理，避免被重复踢
+        g_iRequeue++;
+        hPool.Push(GetEntProp(i, Prop_Send, "m_zombieClass"));
+        if (g_bReady) KickClient(i);
+        RequestFrame(BeginFilter);
+    } else {
+        g_iStuck[i] += STUCK_STEP;
+    }
+}
+
+// 清空全部波次状态；kick = true 时顺手踢掉场上所有特感 Bot、并把安全区里的生还者复活
+void ResetAll(bool kick = false) {
+    g_bTask = false; g_bFinding = false; g_bLate = false; g_bWaveActive = false;
+    g_iValidIdx = 0; g_iAreaIdx = 0; g_iMaxSpawn = 0; g_iRequeue = 0; g_iRetry = 0; g_iAreaRetry = 0;
+    g_iSeq = 0;
+    for (int s = 0; s < MAX_CLIENTS; s++) g_iSpawnSeq[s] = 0;
+    g_fNextSpawn = -1.0;
+    hNear.Clear(); hPool.Clear(); hValid.Clear();
+    hBatch.Clear(); hRecent.Clear();
+    if (hPathFail != null) hPathFail.Clear();
+    CountdownStop();
+    if (!kick) return;
+
+    for (int i = 1; i <= MaxClients; i++) {
+        if (IsInfBot(i)) {
+            g_iStuck[i] = 0;
+            if (g_bReady && IsClientInGame(i) && !IsClientInKickQueue(i)) KickClient(i);
+        }
+        if (!L4D_HasAnySurvivorLeftSafeArea() && IsSurvivor(i) && !IsPlayerAlive(i)) L4D_RespawnPlayer(i);
+    }
+}
+
+// 排除与已缓存候选点距离过近的新点，避免同一批刷点堆在一起
+static bool IsTooCloseToExistingPositions(const float pos[3]) {
+    int n = hValid.Length;
+    if (n == 0) return false;
+    float existing[3];
+    for (int i = 0; i < n; i++) {
+        hValid.GetArray(i, existing, 3);
+        if (GetVectorDistance(pos, existing) < MIN_SPAWN_POS_DISTANCE) return true;
+    }
+    return false;
+}
+
+// ============================================================================
+//  可见性判定
+// ============================================================================
+
+// 任意一名生还者看得见这个点就算“被看见”。
+// 直接用引擎终审 CanSpawnAt 代替插件射线：CanSpawnAt 返回 true 表示没被看见。
+static bool IsSeenByTeam(const float pos[3]) {
+    float check[3];
+    check = pos;
+    return !CanSpawnAt(check, ENGINE_SCREEN_VIS_Z);
+}
+
+// 返回 true 表示这个点不该刷（贴脸或会被看见），顺带给出最近生还者及其距离。
+// “贴脸”只看 spawn_min_dist；其余交给 CanSpawnAt（引擎 IsVisibleToTeam）。
+static bool IsSpawnVisible(const float pos[3], int &closest, float &cdist) {
+    closest = -1; cdist = 999999.0;
+    for (int i = 1; i <= MaxClients; i++) {
+        if (!g_bAlive[i]) continue;
+        float d = GetVectorDistance(pos, g_fOrigin[i]);
+        if (d < cdist) { cdist = d; closest = i; }
+    }
+    if (closest != -1 && cdist < g_fMinDist) return true;   // 贴脸了，不刷
+    return IsSeenByTeam(pos);
+}
+
+// 高处补偿：点比该生还者高多少，就按 HIGH_MULT 折算成额外寻路预算。
+// 用连续函数，避免“98 单位高差没补偿、102 单位突然多 200 预算”的断点；封顶 HIGH_MAX。
+static float PathDist(const float pos[3], int survivor, float base) {
+    float diff = pos[2] - g_fOrigin[survivor][2];
+    if (diff <= 0.0) return base;
+    float comp = diff * HIGH_MULT;
+    if (comp > HIGH_MAX) comp = HIGH_MAX;
+    return base + comp;
+}
+
+// ============================================================================
+//  空间判定：两条体对角线从脚向头打 NPC 固体笔刷
+//  取样盒按引擎特感 hull 定：32×32×72（mins ±16/±16/0，maxs ±16/±16/72）。
+//  当前固定用水平 ±15、脚底 +10、头顶 +70 这组实测值：
+//  两条线都打不到笔刷才算放得下；任一命中即视为卡点。
+//  只认世界笔刷几何：玩家不挡；env_physics_blocker 一律不参与判定（不论 m_nBlockType 是什么值都直接过滤）。
+// ============================================================================
+
+// 射线过滤器：决定哪些实体参与“卡点”射线检测
+static bool TraceFilter(int e, int mask) {
+    if (e == 0) return true;             // world 实体编号为 0，必须放行，否则墙/地面不挡射线
+    if (e <= MaxClients) return false;   // 过滤玩家，避免射线被自己/其他角色挡住
+    if (!IsValidEntity(e)) return false; // 无效实体不参与
+
+    // 按槽位缓存“是不是 env_physics_blocker”，避免每条射线都查一次类名
+    int type = (e >= 0 && e < MAX_ENTITY_INDEX) ? g_iEntType[e] : ENT_UNKNOWN;
+    if (!type) {
+        char cls[32];
+        GetEntityClassname(e, cls, sizeof cls);
+        type = StrEqual(cls, "env_physics_blocker") ? ENT_BLOCKER : ENT_PLAIN;
+        if (e >= 0 && e < MAX_ENTITY_INDEX) g_iEntType[e] = type;
+    }
+    // env_physics_blocker 一律过滤：m_nBlockType 返回任何值都不算挡路
+    if (type == ENT_BLOCKER) return false;
+    return true;
+}
+
+// 执行一次只针对 NPC 固体笔刷的射线检测，并返回是否命中
+static bool TraceRayForStuck(const float f_Start[3], const float f_End[3]) {
+    TR_TraceRayFilter(f_Start, f_End, MASK_NPCSOLID_BRUSHONLY, RayType_EndPoint, TraceFilter);
+    return TR_DidHit();
+}
+
+// 检测位置是否卡点：左上→右下、左下→右上两条体对角线，任一命中笔刷即返回 true（不能刷）
+static bool IsStuckPos(const float pos[3]) {
+    float f_RayStart1[3], f_RayEnd1[3];
+    f_RayStart1[0] = pos[0] - 15.0; f_RayStart1[1] = pos[1] + 15.0; f_RayStart1[2] = pos[2] + 50.0;
+    f_RayEnd1[0] = pos[0] + 15.0; f_RayEnd1[1] = pos[1] - 15.0; f_RayEnd1[2] = pos[2] + 10.0;
+    if (TraceRayForStuck(f_RayStart1, f_RayEnd1)) return true;
+
+    float f_RayStart2[3], f_RayEnd2[3];
+    f_RayStart2[0] = pos[0] - 15.0; f_RayStart2[1] = pos[1] - 15.0; f_RayStart2[2] = pos[2] + 10.0;
+    f_RayEnd2[0] = pos[0] + 15.0; f_RayEnd2[1] = pos[1] + 15.0; f_RayEnd2[2] = pos[2] + 50.0;
+    return TraceRayForStuck(f_RayStart2, f_RayEnd2);
+}
+
+// ============================================================================
+//  引擎终审：CDirectorTacticalServices::IsVisibleToTeam
+// ============================================================================
+
+// bool CDirectorTacticalServices::IsVisibleToTeam(const Vector&, int team, int flags,
+//     float maxDist, TerrorNavArea*, const CBaseEntity*) const
+// 引擎自带的“生还者全队可见”判定：遍历所有存活生还者，用引擎视线掩码 0x2006041 打视线。
+// 插件固定以 team=2（生还者）、flags=5（bit0 跳过 PVS 预判 | bit2 跳过导航区禁视检查）、
+// maxDist=0、area=0、ignore=0 调用；
+// this 从不被读，用 SDKCall_Static 显式压 0。
+// 返回 true = 被生还者看见 → 拒点；返回 false = 不可见 → 可以刷。
+#define VIS_FLAG_SKIP_PVS  (1 << 0)
+#define VIS_FLAG_SKIP_NAV  (1 << 2)
+static bool IsVisibleToTeam(const float pos[3]) {
+    if (hVisTeam == null) return true;   // 签名没准备好时保守拒点
+    return SDKCall(hVisTeam, 0, pos, TEAM_SURVIVOR, VIS_FLAG_SKIP_PVS | VIS_FLAG_SKIP_NAV, 0.0, 0, 0);
+}
+
+// 终审入口：在 pos 基础上抬高 zOffset 取样，没被生还者看见返回 true（可刷）。
+// spawn_engine_check 0：跳过引擎可见性判定，直接放行。
+static bool CanSpawnAt(const float pos[3], float zOffset = ENGINE_SPAWN_VIS_Z) {
+    if (!cEngineCheck.BoolValue) return true;
+    float check[3];
+    check = pos;
+    check[2] += zOffset;
+    return !IsVisibleToTeam(check);
+}
+
+// ============================================================================
+//  寻路与性能降载
+// ============================================================================
+
+// 建路判定：直接使用 Left4DHooks 的 L4D2_NavAreaBuildPath
+// （走引擎 NavAreaBuildPath<ShortestPathCost>，不再经过 VScript 包装）
+// 起点直接用候选点所属的导航区，终点取生还者脚下最近导航区。
+// 同一对导航区在不超过已知失败预算时直接命中失败缓存，避免反复做注定失败的寻路；
+// builds 只统计真正调用引擎寻路的次数（缓存命中不算），用于每帧寻路配额。
+static bool IsPathReachable(Address startArea, const float endPos[3], float maxLen, int &builds) {
+    if (startArea == Address_Null) return false;
+    Address endArea = view_as<Address>(L4D_GetNearestNavArea(endPos, 300.0, false, false, false, TEAM_INFECTED));
+    if (endArea == Address_Null) return false;
+
+    char key[32];
+    Format(key, sizeof key, "%d:%d", view_as<int>(startArea), view_as<int>(endArea));
+    float failedDist;
+    if (hPathFail != null && hPathFail.GetValue(key, failedDist) && failedDist >= maxLen) return false;
+
+    bool found = L4D2_NavAreaBuildPath(startArea, endArea, maxLen, TEAM_INFECTED, false);
+    builds++;
+    if (!found && hPathFail != null) {
+        // 记录失败过的最大预算：以后只有预算比它更大时才值得再试一次
+        if (!hPathFail.GetValue(key, failedDist) || maxLen > failedDist) hPathFail.SetValue(key, maxLen);
+    }
+    return found;
+}
+
+// 按平滑帧耗时降载：高压少扫描 / 少寻路，持续恢复后回到配置值
+static void UpdatePressure() {
+    float now = GetEngineTime();
+    if (g_fLastFrame > 0.0) {
+        float ms = (now - g_fLastFrame) * 1000.0;
+        if (ms > 0.0 && ms < 250.0) {   // 忽略卡顿 / 切图造成的异常大间隔
+            g_fSmooth = (g_fSmooth <= 0.0) ? ms : g_fSmooth * 0.8 + ms * 0.2;
+            if (g_fSmooth > g_fCritical) {
+                g_fRecoverStart = 0.0; g_iDynScan = 600; g_iDynPath = 3;
+            } else if (g_fSmooth > g_fPressure) {
+                g_fRecoverStart = 0.0; g_iDynScan = 800; g_iDynPath = 9;
+            } else if (g_fSmooth < g_fRecover) {
+                if (g_iDynPath != g_iPath || g_iDynScan != g_iScan) {
+                    if (g_fRecoverStart <= 0.0) g_fRecoverStart = now;
+                    else if (now - g_fRecoverStart >= g_fRecoverDelay) {
+                        g_iDynPath = g_iPath; g_iDynScan = g_iScan; g_fRecoverStart = 0.0;
+                    }
+                } else {
+                    g_fRecoverStart = 0.0;
+                }
+            } else {
+                g_fRecoverStart = 0.0;
+            }
+        }
+    }
+    g_fLastFrame = now;
+}
+
+// ============================================================================
+//  查询工具
+// ============================================================================
+
+// 刷新生还者快照（是否存活 / 脚下坐标）
+static void RefreshSurvs() {
+    for (int i = 1; i <= MaxClients; i++) {
+        g_bAlive[i] = IsSurvivor(i) && IsPlayerAlive(i);
+        if (g_bAlive[i]) GetClientAbsOrigin(i, g_fOrigin[i]);
+    }
+}
+
+// 领头生还者：流程距离最远、且没倒地 / 没挂边的那一个
+static int LeadSurvivor() {
+    int best = -1;
+    float bestFlow = -1.0;
+    for (int i = 1; i <= MaxClients; i++) {
+        if (!IsSurvivor(i) || !IsPlayerAlive(i)) continue;
+        if (L4D_IsPlayerIncapacitated(i) || L4D_IsPlayerHangingFromLedge(i)) continue;
+        float flow = L4D2Direct_GetFlowDistance(i);
+        if (flow > bestFlow) { bestFlow = flow; best = i; }
+    }
+    return best;
+}
+
+// 生还者是否正被控（被舌头 / 扑击 / 拖拽 / 重击 / 骑乘）
+static bool IsPinned(int c) {
+    return GetEntPropEnt(c, Prop_Send, "m_tongueOwner") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_pounceAttacker") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_carryAttacker") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_pummelAttacker") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_jockeyAttacker") > 0;
+}
+
+// 特感是否正在控人（对应上面五个属性在特感身上的 victim 版本）
+static bool IsPinning(int c) {
+    return GetEntPropEnt(c, Prop_Send, "m_tongueVictim") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_jockeyVictim") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_pounceVictim") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_pummelVictim") > 0
+        || GetEntPropEnt(c, Prop_Send, "m_carryVictim") > 0;
+}
+
+// 每帧让在场的特感调用一次 Infected::AttackSurvivorTeam，持续主动追打生还者；
+// 六种特感和 Tank 都算（IsInfBot 仍只管 Smoker..Charger，避免影响名额/上限等其他逻辑）；
+// 正在爬梯子的跳过，避免打断引擎自己的爬梯移动。
+static void SpecialsAttack() {
+    if (hAttack == null) return;
+    for (int i = 1; i <= MaxClients; i++) {
+        if (!IsAttackBot(i) || !IsPlayerAlive(i)) continue;
+        if (GetEntityMoveType(i) & MOVETYPE_LADDER) continue;
+        SDKCall(hAttack, i);
+    }
+}
+
+// AttackSurvivorTeam 的调用对象：Smoker..Charger 的 Bot，外加 Tank Bot
+static bool IsAttackBot(int c) {
+    if (c <= 0 || c > MaxClients || !IsClientInGame(c) || !IsFakeClient(c)) return false;
+    if (GetClientTeam(c) != TEAM_INFECTED) return false;
+    int z = GetEntProp(c, Prop_Send, "m_zombieClass");
+    return (z >= Z_SMOKER && z <= Z_CHARGER) || z == Z_TANK;
+}
+
+// 是否是本服的特感 Bot（阵营正确且职业在 Smoker..Charger）
+static bool IsInfBot(int c) {
+    if (c <= 0 || c > MaxClients || !IsClientInGame(c) || !IsFakeClient(c)) return false;
+    int z = GetEntProp(c, Prop_Send, "m_zombieClass");
+    return GetClientTeam(c) == TEAM_INFECTED && z >= Z_SMOKER && z <= Z_CHARGER;
+}
+
+// 场上真实特感数（Smoker..Charger）：真人特感和 Bot 都算，正在被踢的不算（下一帧就没了）
+static int CountSpecials() {
+    int n = 0;
+    for (int i = 1; i <= MaxClients; i++) {
+        if (!IsClientInGame(i) || IsClientInKickQueue(i)) continue;
+        if (GetClientTeam(i) != TEAM_INFECTED || !IsPlayerAlive(i)) continue;
+        int z = GetEntProp(i, Prop_Send, "m_zombieClass");
+        if (z >= Z_SMOKER && z <= Z_CHARGER) n++;
+    }
+    return n;
+}
+
+// 硬上限兜底：超过上限就把多出来的踢掉。只踢 Bot（真人超了是玩家自己换的特感，踢人会炸服），
+// 优先踢最早刷的（g_iSpawnSeq 为 0 的多半是引擎导演自己补的，最先回收）。
+static void EnforceSpecialCap() {
+    if (g_iLimit <= 0) return;
+    int over = CountSpecials() - g_iLimit;
+    if (over <= 0) return;
+    while (over-- > 0) {
+        int victim = 0, oldest = 0x7FFFFFFF;
+        for (int i = 1; i <= MaxClients; i++) {
+            if (!IsInfBot(i) || !IsPlayerAlive(i) || IsClientInKickQueue(i)) continue;
+            if (g_iSpawnSeq[i] < oldest) { oldest = g_iSpawnSeq[i]; victim = i; }
+        }
+        if (!victim) return;                 // 剩下的都是真人特感：不动
+        g_iSpawnSeq[victim] = 0x7FFFFFFF;    // 标记已选中，避免同一只被反复挑中
+        g_iStuck[victim] = -1000;            // 同样标记，巡检不再处理它
+        KickClient(victim);
+    }
+}
+
+// 该客户端是否是在场生还者（含 Bot / 真人）
+static bool IsSurvivor(int c) {
+    return c > 0 && c <= MaxClients && IsClientInGame(c) && GetClientTeam(c) == TEAM_SURVIVOR;
+}
+
+// 复活间隔 = 基础间隔 × 倍率。倍率以“6 特 = 1.5”为基准，每少 1 只减 0.1；
+// 上限做了 clamp，所以特感数 >6 时倍率恒为 1.5。最短 1 秒。
+static float RespawnDelay() {
+    float mult = RESPAWN_MULT + float(g_iLimit - 6) * 0.1;
+    if (mult > RESPAWN_MULT) mult = RESPAWN_MULT;
+    float v = g_fInterval * mult;
+    return v < 1.0 ? 1.0 : v;
+}
+
+// ============================================================================
+//  gamedata 与 SDKCall 准备
+// ============================================================================
+static void GetGamedata() {
+    char path[PLATFORM_MAX_PATH];
+    BuildPath(Path_SM, path, sizeof path, "gamedata/%s.txt", GAMEDATA);
+    if (FileExists(path)) hConf = LoadGameConfigFile(GAMEDATA);
     PrepSDKCall();
 }
 
-// 从内存地址逐字节读取以空字符结尾的字符串，供 Windows 跳转表解析特感名称。
-void LoadStringFromAdddress(Address addr, char[] buffer, int maxlength) {
-    int i = 0;
-    while (i < maxlength) {
-        char val = LoadFromAddress(addr + view_as<Address>(i), NumberType_Int8);
-        if (val == 0) { buffer[i] = 0; break; }
-        buffer[i] = val;
-        i++;
-    }
-    buffer[maxlength - 1] = 0;
-}
-
-// 用已解析出的内存地址创建静态 SDKCall；参数为 Bot 名称，返回 CBasePlayer。
-Handle PrepCreateBotCallFromAddress(Handle hSiFuncTrie, const char[] siName) {
-    Address addr;
+// 签名版本：NextBotCreatePlayerBot<Smoker> 等；入参职业名，返回新客户端实体
+static Handle PrepSigCall(int z) {
+    char sig[64];
+    Format(sig, sizeof sig, "NextBotCreatePlayerBot<%s>", zBotNames[z]);
     StartPrepSDKCall(SDKCall_Static);
-    if (!GetTrieValue(hSiFuncTrie, siName, addr) || !PrepSDKCall_SetAddress(addr)) {
-        SetFailState("Unable to find NextBotCreatePlayer<%s> address in memory.", siName);
-        return null;
+    if (!PrepSDKCall_SetFromConf(hConf, SDKConf_Signature, sig)) {
+        SetFailState("Unable to find %s signature in gamedata file.", sig);
     }
     PrepSDKCall_AddParameter(SDKType_String, SDKPass_Pointer);
     PrepSDKCall_SetReturnInfo(SDKType_CBasePlayer, SDKPass_Pointer);
     return EndPrepSDKCall();
 }
 
-// Windows 专用路径：解析跳转表里的名称与相对函数地址，建立六类特感创建函数。
-void PrepWindowsCreateBotCalls(Address jumpTableAddr) {
-    Handle hInfectedFuncs = CreateTrie();
-    for (int i = 0; i < 7; i++) {
-        Address caseBase = jumpTableAddr + view_as<Address>(i * 12);
-        Address siStringAddr = view_as<Address>(LoadFromAddress(caseBase + view_as<Address>(1), NumberType_Int32));
-        static char siName[32];
-        LoadStringFromAdddress(siStringAddr, siName, sizeof(siName));
+static void PrepSDKCall() {
+    if (!hConf) SetFailState("Unable to find %s.txt gamedata.", GAMEDATA);
 
-        Address funcRefAddr = caseBase + view_as<Address>(6);
-        int funcRelOffset = LoadFromAddress(funcRefAddr, NumberType_Int32);
-        Address callOffsetBase = caseBase + view_as<Address>(10);
-        Address nextBotCreatePlayerBotTAddr = callOffsetBase + view_as<Address>(funcRelOffset);
-
-        SetTrieValue(hInfectedFuncs, siName, nextBotCreatePlayerBotTAddr);
+    // 六个职业的建人函数全部走签名解析
+    for (int z = Z_SMOKER; z <= Z_CHARGER; z++) {
+        hCreateBot[z] = PrepSigCall(z);
+        if (!hCreateBot[z]) SetFailState("Cannot initialize NextBotCreatePlayerBot<%s> SDKCall.", zBotNames[z]);
     }
 
-    hCreateSmoker = PrepCreateBotCallFromAddress(hInfectedFuncs, "Smoker");
-    if (hCreateSmoker == null) { SetFailState("Cannot initialize %s SDKCall, address lookup failed.", NAME_CreateSmoker); return; }
-    hCreateBoomer = PrepCreateBotCallFromAddress(hInfectedFuncs, "Boomer");
-    if (hCreateBoomer == null) { SetFailState("Cannot initialize %s SDKCall, address lookup failed.", NAME_CreateBoomer); return; }
-    hCreateHunter = PrepCreateBotCallFromAddress(hInfectedFuncs, "Hunter");
-    if (hCreateHunter == null) { SetFailState("Cannot initialize %s SDKCall, address lookup failed.", NAME_CreateHunter); return; }
-    hCreateSpitter = PrepCreateBotCallFromAddress(hInfectedFuncs, "Spitter");
-    if (hCreateSpitter == null) { SetFailState("Cannot initialize %s SDKCall, address lookup failed.", NAME_CreateSpitter); return; }
-    hCreateJockey = PrepCreateBotCallFromAddress(hInfectedFuncs, "Jockey");
-    if (hCreateJockey == null) { SetFailState("Cannot initialize %s SDKCall, address lookup failed.", NAME_CreateJockey); return; }
-    hCreateCharger = PrepCreateBotCallFromAddress(hInfectedFuncs, "Charger");
-    if (hCreateCharger == null) { SetFailState("Cannot initialize %s SDKCall, address lookup failed.", NAME_CreateCharger); return; }
-    delete hInfectedFuncs;
-}
-
-// 非 Windows 跳转表路径：分别从 gamedata 签名准备二代及一代特感创建函数。
-void PrepL4D2CreateBotCalls() {
-    hCreateSpitter = PrepSDKCallForBot(NAME_CreateSpitter);
-    if (hCreateSpitter == null) { SetFailState("Cannot initialize %s SDKCall, signature is broken.", NAME_CreateSpitter); return; }
-    hCreateJockey = PrepSDKCallForBot(NAME_CreateJockey);
-    if (hCreateJockey == null) { SetFailState("Cannot initialize %s SDKCall, signature is broken.", NAME_CreateJockey); return; }
-    hCreateCharger = PrepSDKCallForBot(NAME_CreateCharger);
-    if (hCreateCharger == null) { SetFailState("Cannot initialize %s SDKCall, signature is broken.", NAME_CreateCharger); return; }
-}
-
-void PrepL4D1CreateBotCalls() {
-    hCreateSmoker = PrepSDKCallForBot(NAME_CreateSmoker);
-    if (hCreateSmoker == null) { SetFailState("Cannot initialize %s SDKCall, signature is broken.", NAME_CreateSmoker); return; }
-    hCreateBoomer = PrepSDKCallForBot(NAME_CreateBoomer);
-    if (hCreateBoomer == null) { SetFailState("Cannot initialize %s SDKCall, signature is broken.", NAME_CreateBoomer); return; }
-    hCreateHunter = PrepSDKCallForBot(NAME_CreateHunter);
-    if (hCreateHunter == null) { SetFailState("Cannot initialize %s SDKCall, signature is broken.", NAME_CreateHunter); return; }
-}
-
-// 按 gamedata 中指定名称的签名准备一个特感创建 SDKCall。
-Handle PrepSDKCallForBot(const char[] botName) {
+    // CDirectorTacticalServices::IsVisibleToTeam：this 显式压 0（函数从不读 this）
     StartPrepSDKCall(SDKCall_Static);
-    if (!PrepSDKCall_SetFromConf(hConf, SDKConf_Signature, botName)) {
-        SetFailState("Unable to find %s signature in gamedata file.", botName);
-        return null;
+    if (!PrepSDKCall_SetFromConf(hConf, SDKConf_Signature, "CDirectorTacticalServices::IsVisibleToTeam")) {
+        SetFailState("Cannot find CDirectorTacticalServices::IsVisibleToTeam signature in gamedata (gamedata 只提供 linux 签名).");
     }
-    PrepSDKCall_AddParameter(SDKType_String, SDKPass_Pointer);
-    PrepSDKCall_SetReturnInfo(SDKType_CBasePlayer, SDKPass_Pointer);
-    return EndPrepSDKCall();
-}
+    PrepSDKCall_AddParameter(SDKType_PlainOldData, SDKPass_Plain);   // this
+    PrepSDKCall_AddParameter(SDKType_Vector, SDKPass_Pointer);       // const Vector&
+    PrepSDKCall_AddParameter(SDKType_PlainOldData, SDKPass_Plain);   // int team
+    PrepSDKCall_AddParameter(SDKType_PlainOldData, SDKPass_Plain);   // int flags
+    PrepSDKCall_AddParameter(SDKType_Float, SDKPass_Plain);          // float maxDist
+    PrepSDKCall_AddParameter(SDKType_PlainOldData, SDKPass_Plain);   // TerrorNavArea*
+    PrepSDKCall_AddParameter(SDKType_PlainOldData, SDKPass_Plain);   // const CBaseEntity*
+    PrepSDKCall_SetReturnInfo(SDKType_Bool, SDKPass_Plain);
+    hVisTeam = EndPrepSDKCall();
+    if (!hVisTeam) SetFailState("Cannot initialize CDirectorTacticalServices::IsVisibleToTeam SDKCall.");
 
-// 自动选择 Windows 地址解析或普通签名初始化，最后准备特感进攻生还者的实体调用。
-void PrepSDKCall() {
-    if (hConf == null) { SetFailState("Unable to find %s.txt gamedata.", GAMEDATA); return; }
-
-    Address replaceWithBot = GameConfGetAddress(hConf, "NextBotCreatePlayerBot.jumptable");
-    if(replaceWithBot != Address_Null && LoadFromAddress(replaceWithBot, NumberType_Int8) == 0x68) {
-        PrepWindowsCreateBotCalls(replaceWithBot);
-    } else {
-        PrepL4D2CreateBotCalls();
-        PrepL4D1CreateBotCalls();
-    }
-
+    // Infected::AttackSurvivorTeam：SDKCall_Entity，this 就是特感客户端实体
     StartPrepSDKCall(SDKCall_Entity);
-    if (!PrepSDKCall_SetFromConf(hConf, SDKConf_Signature, NAME_InfectedAttackSurvivorTeam)) {
-        SetFailState("Unable to find %s signature in gamedata file.", NAME_InfectedAttackSurvivorTeam); return;
+    if (!PrepSDKCall_SetFromConf(hConf, SDKConf_Signature, "Infected::AttackSurvivorTeam")) {
+        SetFailState("Unable to find Infected::AttackSurvivorTeam signature in gamedata file.");
     }
-    hInfectedAttackSurvivorTeam = EndPrepSDKCall();
-    if (hInfectedAttackSurvivorTeam == null) {
-        SetFailState("Cannot initialize %s SDKCall, signature is broken.", NAME_InfectedAttackSurvivorTeam); return;
-    }
+    hAttack = EndPrepSDKCall();
+    if (!hAttack) SetFailState("Cannot initialize Infected::AttackSurvivorTeam SDKCall, signature is broken.");
 }
 
-// ===== HUD 复活倒计时 =====
-// 借用游戏的 Scavenge 回合计时器显示刷特倒计时；所有操作前检查空计时器。
-CountdownTimer SpawnCountdownPointer()
-{
-    return L4D2Direct_GetScavengeRoundSetupTimer();
+// ============================================================================
+//  HUD 复活倒计时（借用 scavenge 回合准备计时器，配合 ready_countdown 面板）
+// ============================================================================
+static CountdownTimer Countdown() { return L4D2Direct_GetScavengeRoundSetupTimer(); }
+
+// 起倒计时：对真人客户端弹出 ready_countdown 面板，并把计时器起点重置到当前时刻
+static void CountdownStart(float duration) {
+    CountdownTimer t = Countdown();
+    if (t == CTimer_Null) return;
+    for (int i = 1; i <= MaxClients; i++) {
+        if (IsClientInGame(i) && !IsFakeClient(i)) ShowVGUIPanel(i, "ready_countdown", _, true);
+    }
+    // CTimer_Start 对“已经开始过”的计时器是直接返回的（不会重新起算），
+    // 必须先 Reset 把起点挪到当前时刻，否则面板会一直显示上次跑完的 0。
+    CTimer_Reset(t);
+    CTimer_Start(t, duration);
 }
 
-stock void SpawnCountdown_Start(float flDuration)
-{
-    // CTimer_Null 时直接返回，避免对空计时器做写操作把服务器搞崩
-    CountdownTimer pTimer = SpawnCountdownPointer();
-    if (pTimer == CTimer_Null)
-    {
-        return;
-    }
-
-    for (int i = 1; i <= MaxClients; i++)
-    {
-        if (IsClientInGame(i) && !IsFakeClient(i))
-        {
-            ShowVGUIPanel(i, "ready_countdown", _, true);
-        }
-    }
-    CTimer_Start(pTimer, flDuration);
-}
-
-stock bool SpawnCountdown_IsRunning()
-{
-    CountdownTimer pTimer = SpawnCountdownPointer();
-    return pTimer != CTimer_Null && CTimer_HasStarted(pTimer);
-}
-
-stock void SpawnCountdown_Stop()
-{
-    CountdownTimer pTimer = SpawnCountdownPointer();
-    if (pTimer == CTimer_Null)
-    {
-        return;
-    }
-
-    CTimer_Invalidate(pTimer);
-    for (int i = 1; i <= MaxClients; i++)
-    {
-        if (IsClientInGame(i) && !IsFakeClient(i))
-        {
-            ShowVGUIPanel(i, "ready_countdown", _, false);
-        }
+// 收倒计时：无条件 Invalidate + 关面板。
+// 不能再用 CTimer_HasStarted 做门控——计时器跑完之后这个状态不一定是 false，
+// 门控一旦判断错，面板就会带着一个 0 永远挂在屏幕上。
+static void CountdownStop() {
+    CountdownTimer t = Countdown();
+    if (t != CTimer_Null) CTimer_Invalidate(t);
+    for (int i = 1; i <= MaxClients; i++) {
+        if (IsClientInGame(i) && !IsFakeClient(i)) ShowVGUIPanel(i, "ready_countdown", _, false);
     }
 }

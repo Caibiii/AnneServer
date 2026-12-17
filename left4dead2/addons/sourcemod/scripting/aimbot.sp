@@ -15,7 +15,7 @@ public void OnPluginStart()
     // 移除废弃的 FCVAR_PLUGIN 标志，仅保留有效标志
     g_cvAimbotDistance = CreateConVar(
         "sm_aimbot_distance", 
-        "2000.0", 
+        "250.0", 
         "Aimbot activation distance (set to 1.0 to disable distance limit)",
         FCVAR_NOTIFY | FCVAR_DONTRECORD,
         true, 1.0, true, 9999.0

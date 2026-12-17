@@ -68,39 +68,49 @@ public Action Hunter_OnPlayerRunCmd(int hunter, int &buttons, int &impulse, floa
 		}
 		if (DelayExpired(hunter, 0, 0.1) && (buttons & IN_ATTACK) && (GetEntityFlags(hunter) & FL_ONGROUND))
 		{
-			float dist = NearestUnpinnedSurvivorDistance(hunter);
+			int lungeTarget = HunterGetAimSurvivor(hunter);
+			bool targetPinned = (lungeTarget > 0) && IsPinnedByOtherInfected(lungeTarget, hunter);
+			float dist = (lungeTarget > 0) ? HunterDistanceToSurvivor(hunter, lungeTarget) : NearestUnpinnedSurvivorDistance(hunter);
 			DelayStart(hunter, 0);
-			if (!internaltrigger && !(buttons & IN_BACK) && dist < 1000.0 && DelayExpired(hunter, 1, HUNTERATTACKTIME + HUNTERCOOLDOWNTIME))
+			if (targetPinned)
 			{
-				DelayStart(hunter, 1);
+				// 目标是 Charger 正在扛/捶（或其它 SI 已控）的生还者，取消这次起跳
+				SetState(hunter, 0, 0);
 			}
-			if (GetRandomInt(0, 1) == 0)
+			else
 			{
-				if (dist < 1000.0)
+				if (!internaltrigger && !(buttons & IN_BACK) && dist < 1000.0 && DelayExpired(hunter, 1, HUNTERATTACKTIME + HUNTERCOOLDOWNTIME))
 				{
-					if (angles[2] == 0.0)
+					DelayStart(hunter, 1);
+				}
+				if (GetRandomInt(0, 1) == 0)
+				{
+					if (dist < 1000.0)
 					{
-						// 4 / 5 的概率向 10 - 30 度的 x 轴角度突袭，向右， 1 / 5 的概率向 -30 -10 度的 x 轴角度突袭，向左
-						if (GetRandomInt(0, 4))
+						if (angles[2] == 0.0)
 						{
-							angles[0] = GetRandomFloat(20.0, 10.0);
+							// 4 / 5 的概率向 10 - 30 度的 x 轴角度突袭，向右， 1 / 5 的概率向 -30 -10 度的 x 轴角度突袭，向左
+							if (GetRandomInt(0, 4))
+							{
+								angles[0] = GetRandomFloat(20.0, 10.0);
+							}
+							else
+							{
+								angles[0] = GetRandomFloat(-10.0, -20.0);
+							}
+							TeleportEntity(hunter, NULL_VECTOR, angles, NULL_VECTOR);
 						}
-						else
-						{
-							angles[0] = GetRandomFloat(-10.0, -20.0);
-						}
-						TeleportEntity(hunter, NULL_VECTOR, angles, NULL_VECTOR);
+						SetState(hunter, 0, IN_FORWARD);
 					}
-					SetState(hunter, 0, IN_FORWARD);
+					else
+					{
+						SetState(hunter, 0, 0);
+					}
 				}
 				else
 				{
 					SetState(hunter, 0, 0);
 				}
-			}
-			else
-			{
-				SetState(hunter, 0, 0);
 			}
 			react = Plugin_Changed;
 		}
