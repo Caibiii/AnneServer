@@ -1,0 +1,86 @@
+"Games"
+{
+	"left4dead2"
+	{
+		"Functions"
+		{
+			"CTerrorGameRules::IsVersusMode"
+			{
+				"signature"		"CTerrorGameRules::IsVersusMode"
+				"callconv"		"thiscall"
+				"return"		"int"
+				"this"			"address"
+			}
+			"CTerrorGameRules::IsCoopMode"
+			{
+				"signature"		"CTerrorGameRules::IsCoopMode"
+				"callconv"		"thiscall"
+				"return"		"int"
+				"this"			"address"
+			}
+			"CTerrorGameRules::HasPlayerControlledZombies"
+			{
+				"signature"		"CTerrorGameRules::HasPlayerControlledZombies"
+				"callconv"		"thiscall"
+				"return"		"int"
+				"this"			"address"
+			}
+			"CTerrorGameRules::HasConfigurableDifficultySetting"
+			{
+				"signature"		"CTerrorGameRules::HasConfigurableDifficultySetting"
+				"callconv"		"thiscall"
+				"return"		"int"
+				"this"			"address"
+			}
+			"GetDifficulty"
+			{
+				"signature"		"GetDifficulty"
+				"callconv"		"cdecl"
+				"return"		"int"
+			}
+			"CDirector::GetGameModeBase"
+			{
+				"signature"		"CDirector::GetGameModeBase"
+				"callconv"		"thiscall"
+				"return"		"charptr"
+				"this"			"address"
+			}
+		}
+
+		"Signatures"
+		{
+			"CTerrorGameRules::IsVersusMode"
+			{
+				"library"		"server"
+				"linux"			"@_ZN16CTerrorGameRules12IsVersusModeEv"
+			}
+			"CTerrorGameRules::IsCoopMode"
+			{
+				"library"		"server"
+				"linux"			"@_ZN16CTerrorGameRules10IsCoopModeEv"
+			}
+			"CTerrorGameRules::HasPlayerControlledZombies"
+			{
+				"library"		"server"
+				"linux"			"@_ZN16CTerrorGameRules26HasPlayerControlledZombiesEv"
+			}
+			"CTerrorGameRules::HasConfigurableDifficultySetting"
+			{
+				"library"		"server"
+				"linux"			"@_ZN16CTerrorGameRules32HasConfigurableDifficultySettingEv"
+			}
+			"GetDifficulty"
+			{
+				"library"		"server"
+				"linux"			"@_Z13GetDifficultyv"
+			}
+			"CDirector::GetGameModeBase"
+			{
+				"library"		"server"
+				"linux"			"@_ZN9CDirector15GetGameModeBaseEv"
+				"windows"		"\xF7\x05\x2A\x2A\x2A\x2A\x00\x10\x00\x00\x56\x74\x2A\xBE\x2A\x2A\x2A\x2A\xEB\x2A\xA1\x2A\x2A\x2A\x2A\x8B\x2A\x2A\x85\x2A\x75\x2A\xBE\x2A\x2A\x2A\x2A\x8B"
+				/* F7 05 ? ? ? ? 00 10 00 00 56 74 ? BE ? ? ? ? EB ? A1 ? ? ? ? 8B ? ? 85 ? 75 ? BE ? ? ? ? 8B */
+			}
+		}
+	}
+}

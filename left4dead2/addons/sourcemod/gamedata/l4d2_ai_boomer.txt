@@ -1,0 +1,24 @@
+"Games"
+{
+	"left4dead2"
+	{
+		"ActionConstructors"
+		{
+			"BoomerAssault::BoomerAssault"
+			{
+				"signature"		"BoomerAssault::BoomerAssault"
+				"size"			"18504"
+			}
+		}
+
+		"Signatures"
+		{
+			// BoomerAssault::BoomerAssault(void)
+			"BoomerAssault::BoomerAssault"
+			{
+				"library"	"server"
+				"linux"		"@_ZN13BoomerAssaultC2Ev"
+			}
+		}
+	}
+}

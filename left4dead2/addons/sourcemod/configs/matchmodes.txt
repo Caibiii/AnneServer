@@ -1,0 +1,28 @@
+"MatchModes"
+{
+	"AnneHappy药役"
+	{
+		"AnneHappy"
+		{
+			"name" "AnneHappy药役"
+		}
+	}
+	"1vHunters模式"
+	{
+		"Hunters"
+		{
+			"name" "Huntes模式（扣1血）"
+		}
+		"Hunter"
+		{
+			"name" "Hunter模式（扣10血）"
+		}
+	}
+	"单人装B模式"
+	{
+		"Alone"
+		{
+			"name" "单人装B模式"
+		}
+	}
+}

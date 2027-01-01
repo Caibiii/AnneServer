@@ -1,0 +1,24 @@
+"Games"
+{
+	"left4dead2"
+	{
+		"ActionConstructors"
+		{
+			"SpitterAssault::SpitterAssault"
+			{
+				"signature"		"SpitterAssault::SpitterAssault"
+				"size"			"18520"
+			}
+		}
+
+		"Signatures"
+		{
+			// SpitterAssault::SpitterAssault(void)
+			"SpitterAssault::SpitterAssault"
+			{
+				"library"	"server"
+				"linux"		"@_ZN14SpitterAssaultC2Ev"
+			}
+		}
+	}
+}

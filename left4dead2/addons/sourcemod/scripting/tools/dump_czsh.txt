@@ -1,0 +1,456 @@
+00a4a3e0 55             push    ebp                         
+00a4a3e1 89e5           mov     ebp, esp                    
+00a4a3e3 57             push    edi                         
+00a4a3e4 56             push    esi                         
+00a4a3e5 53             push    ebx                         
+00a4a3e6 81ec0c010000   sub     esp, 0x10c                  
+00a4a3ec 8b4518         mov     eax, dword ptr [ebp + 0x18] 
+00a4a3ef 8b5d1c         mov     ebx, dword ptr [ebp + 0x1c] 
+00a4a3f2 898514ffffff   mov     dword ptr [ebp - 0xec], eax 
+00a4a3f8 a1080fff00     mov     eax, dword ptr [0xff0f08]   
+00a4a3fd 890424         mov     dword ptr [esp], eax        
+00a4a400 e87b84e1ff     call    0x862880                      ; _ZNK9CDirector14IsInTransitionEv
+00a4a405 84c0           test    al, al                      
+00a4a407 89c7           mov     edi, eax                    
+00a4a409 0f8539030000   jne     0xa4a748                    
+00a4a40f 8b4514         mov     eax, dword ptr [ebp + 0x14] 
+00a4a412 85c0           test    eax, eax                    
+00a4a414 0f8546030000   jne     0xa4a760                    
+00a4a41a 85db           test    ebx, ebx                    
+00a4a41c 7413           je      0xa4a431                    
+00a4a41e 8b03           mov     eax, dword ptr [ebx]        
+00a4a420 891c24         mov     dword ptr [esp], ebx        
+00a4a423 ff906c010000   call    dword ptr [eax + 0x16c]     
+00a4a429 84c0           test    al, al                      
+00a4a42b 0f85c7030000   jne     0xa4a7f8                    
+00a4a431 ba0b420202     mov     edx, 0x202420b              
+00a4a436 a1c8bdf600     mov     eax, dword ptr [0xf6bdc8]   
+00a4a43b 899510ffffff   mov     dword ptr [ebp - 0xf0], edx 
+00a4a441 8b08           mov     ecx, dword ptr [eax]        
+00a4a443 890424         mov     dword ptr [esp], eax        
+00a4a446 ff517c         call    dword ptr [ecx + 0x7c]      
+00a4a449 89c6           mov     esi, eax                    
+00a4a44b a1c8bdf600     mov     eax, dword ptr [0xf6bdc8]   
+00a4a450 8b08           mov     ecx, dword ptr [eax]        
+00a4a452 890424         mov     dword ptr [esp], eax        
+00a4a455 ff517c         call    dword ptr [ecx + 0x7c]      
+00a4a458 c6857dffffff00 mov     byte ptr [ebp - 0x83], 0    
+00a4a45f 8b550c         mov     edx, dword ptr [ebp + 0xc]  
+00a4a462 c78548ffffff00000000 mov     dword ptr [ebp - 0xb8], 0   
+00a4a46c f30f100d20b4be00 movss   xmm1, dword ptr [0xbeb420]  
+00a4a474 c7854cffffff00000000 mov     dword ptr [ebp - 0xb4], 0   
+00a4a47e c78550ffffff00000000 mov     dword ptr [ebp - 0xb0], 0   
+00a4a488 c78578ffffff00000000 mov     dword ptr [ebp - 0x88], 0   
+00a4a492 f30f102a       movss   xmm5, dword ptr [edx]       
+00a4a496 f30f107618     movss   xmm6, dword ptr [esi + 0x18]
+00a4a49b f30f106204     movss   xmm4, dword ptr [edx + 4]   
+00a4a4a0 f30f5c700c     subss   xmm6, dword ptr [eax + 0xc] 
+00a4a4a5 f30f105a08     movss   xmm3, dword ptr [edx + 8]   
+00a4a4aa f30f11b568ffffff movss   dword ptr [ebp - 0x98], xmm6
+00a4a4b2 f30f59f1       mulss   xmm6, xmm1                  
+00a4a4b6 f30f10561c     movss   xmm2, dword ptr [esi + 0x1c]
+00a4a4bb f30f5c5010     subss   xmm2, dword ptr [eax + 0x10]
+00a4a4c0 f30f11956cffffff movss   dword ptr [ebp - 0x94], xmm2
+00a4a4c8 f30f59d1       mulss   xmm2, xmm1                  
+00a4a4cc f30f104620     movss   xmm0, dword ptr [esi + 0x20]
+00a4a4d1 f30f5c4014     subss   xmm0, dword ptr [eax + 0x14]
+00a4a4d6 f30f11b568ffffff movss   dword ptr [ebp - 0x98], xmm6
+00a4a4de f30f59f6       mulss   xmm6, xmm6                  
+00a4a4e2 f30f11956cffffff movss   dword ptr [ebp - 0x94], xmm2
+00a4a4ea f30f59d2       mulss   xmm2, xmm2                  
+00a4a4ee f30f59c1       mulss   xmm0, xmm1                  
+00a4a4f2 f30f58d6       addss   xmm2, xmm6                  
+00a4a4f6 f30f118570ffffff movss   dword ptr [ebp - 0x90], xmm0
+00a4a4fe f30f59c0       mulss   xmm0, xmm0                  
+00a4a502 f30f58d0       addss   xmm2, xmm0                  
+00a4a506 0f14d2         unpcklps xmm2, xmm2                  
+00a4a509 0f5ad2         cvtps2pd xmm2, xmm2                  
+00a4a50c 660f2f15288bbf00 comisd  xmm2, xmmword ptr [0xbf8b28]
+00a4a514 0f92857cffffff setb    byte ptr [ebp - 0x84]       
+00a4a51b f30f105618     movss   xmm2, dword ptr [esi + 0x18]
+00a4a520 f30f58500c     addss   xmm2, dword ptr [eax + 0xc] 
+00a4a525 f30f119558ffffff movss   dword ptr [ebp - 0xa8], xmm2
+00a4a52d f30f59d1       mulss   xmm2, xmm1                  
+00a4a531 f30f10461c     movss   xmm0, dword ptr [esi + 0x1c]
+00a4a536 f30f584010     addss   xmm0, dword ptr [eax + 0x10]
+00a4a53b f30f58ea       addss   xmm5, xmm2                  
+00a4a53f f30f11855cffffff movss   dword ptr [ebp - 0xa4], xmm0
+00a4a547 0f28f0         movaps  xmm6, xmm0                  
+00a4a54a f30f104620     movss   xmm0, dword ptr [esi + 0x20]
+00a4a54f f30f59f1       mulss   xmm6, xmm1                  
+00a4a553 8d7594         lea     esi, [ebp - 0x6c]           
+00a4a556 f30f584014     addss   xmm0, dword ptr [eax + 0x14]
+00a4a55b f30f11ad38ffffff movss   dword ptr [ebp - 0xc8], xmm5
+00a4a563 f30f58e6       addss   xmm4, xmm6                  
+00a4a567 f30f59c1       mulss   xmm0, xmm1                  
+00a4a56b f30f11a53cffffff movss   dword ptr [ebp - 0xc4], xmm4
+00a4a573 f30f58d8       addss   xmm3, xmm0                  
+00a4a577 f30f119d40ffffff movss   dword ptr [ebp - 0xc0], xmm3
+00a4a57f f30f100d508bbf00 movss   xmm1, dword ptr [0xbf8b50]  
+00a4a587 895c2404       mov     dword ptr [esp + 4], ebx    
+00a4a58b 0f57d1         xorps   xmm2, xmm1                  
+00a4a58e 0f57f1         xorps   xmm6, xmm1                  
+00a4a591 8d9d28ffffff   lea     ebx, [ebp - 0xd8]           
+00a4a597 c744240c00000000 mov     dword ptr [esp + 0xc], 0    
+00a4a59f 0f57c8         xorps   xmm1, xmm0                  
+00a4a5a2 c744240808000000 mov     dword ptr [esp + 8], 8      
+00a4a5aa 891c24         mov     dword ptr [esp], ebx        
+00a4a5ad f30f119558ffffff movss   dword ptr [ebp - 0xa8], xmm2
+00a4a5b5 f30f11b55cffffff movss   dword ptr [ebp - 0xa4], xmm6
+00a4a5bd f30f118d60ffffff movss   dword ptr [ebp - 0xa0], xmm1
+00a4a5c5 e8265cb2ff     call    0x5701f0                      ; _ZN18CTraceFilterSimpleC2EPK13IHandleEntityiPFbPS0_iE
+00a4a5ca a1e040fd00     mov     eax, dword ptr [0xfd40e0]   
+00a4a5cf 8b9510ffffff   mov     edx, dword ptr [ebp - 0xf0] 
+00a4a5d5 8b08           mov     ecx, dword ptr [eax]        
+00a4a5d7 890424         mov     dword ptr [esp], eax        
+00a4a5da 89542408       mov     dword ptr [esp + 8], edx    
+00a4a5de 8d9538ffffff   lea     edx, [ebp - 0xc8]           
+00a4a5e4 89742410       mov     dword ptr [esp + 0x10], esi 
+00a4a5e8 895c240c       mov     dword ptr [esp + 0xc], ebx  
+00a4a5ec 89542404       mov     dword ptr [esp + 4], edx    
+00a4a5f0 ff5114         call    dword ptr [ecx + 0x14]      
+00a4a5f3 a1fc6bfa00     mov     eax, dword ptr [0xfa6bfc]   
+00a4a5f8 8b4030         mov     eax, dword ptr [eax + 0x30] 
+00a4a5fb 85c0           test    eax, eax                    
+00a4a5fd 7437           je      0xa4a636                    
+00a4a5ff 8d45a0         lea     eax, [ebp - 0x60]           
+00a4a602 c7442418000080bf mov     dword ptr [esp + 0x18], 0xbf800000
+00a4a60a c744241401000000 mov     dword ptr [esp + 0x14], 1   
+00a4a612 c744241000000000 mov     dword ptr [esp + 0x10], 0   
+00a4a61a c744240cff000000 mov     dword ptr [esp + 0xc], 0xff 
+00a4a622 c7442408ff000000 mov     dword ptr [esp + 8], 0xff   
+00a4a62a 89442404       mov     dword ptr [esp + 4], eax    
+00a4a62e 893424         mov     dword ptr [esp], esi        
+00a4a631 e8dae4ceff     call    0x738b10                      ; _Z13DebugDrawLineRK6VectorS1_iiibf
+00a4a636 807dcb00       cmp     byte ptr [ebp - 0x35], 0    
+00a4a63a 0f8530010000   jne     0xa4a770                    
+00a4a640 f30f103dcca6be00 movss   xmm7, dword ptr [0xbea6cc]  
+00a4a648 0f2f7dc0       comiss  xmm7, dword ptr [ebp - 0x40]
+00a4a64c 0f871e010000   ja      0xa4a770                    
+00a4a652 8b5510         mov     edx, dword ptr [ebp + 0x10] 
+00a4a655 85d2           test    edx, edx                    
+00a4a657 0f845f020000   je      0xa4a8bc                    
+00a4a65d a1080fff00     mov     eax, dword ptr [0xff0f08]   
+00a4a662 8b8048060000   mov     eax, dword ptr [eax + 0x648]
+00a4a668 890424         mov     dword ptr [esp], eax        
+00a4a66b e8e000e4ff     call    0x88a750                      ; _ZNK22CDirectorChallengeMode7TankRunEv
+00a4a670 803d5196010100 cmp     byte ptr [0x1019651], 0     
+00a4a677 89c6           mov     esi, eax                    
+00a4a679 0f8481000000   je      0xa4a700                    
+00a4a67f 0fb68514ffffff movzx   eax, byte ptr [ebp - 0xec]  
+00a4a686 837d1409       cmp     dword ptr [ebp + 0x14], 9   
+00a4a68a a2e8800101     mov     byte ptr [0x10180e8], al    
+00a4a68f 0f84b3000000   je      0xa4a748                    
+00a4a695 8b4514         mov     eax, dword ptr [ebp + 0x14] 
+00a4a698 85c0           test    eax, eax                    
+00a4a69a a3e4800101     mov     dword ptr [0x10180e4], eax  
+00a4a69f 7457           je      0xa4a6f8                    
+00a4a6a1 803d5196010100 cmp     byte ptr [0x1019651], 0     
+00a4a6a8 8b4514         mov     eax, dword ptr [ebp + 0x14] 
+00a4a6ab 0f841f030000   je      0xa4a9d0                    
+00a4a6b1 83f807         cmp     eax, 7                      
+00a4a6b4 7542           jne     0xa4a6f8                    
+00a4a6b6 803d5196010100 cmp     byte ptr [0x1019651], 0     
+00a4a6bd 7539           jne     0xa4a6f8                    
+00a4a6bf 8b4510         mov     eax, dword ptr [ebp + 0x10] 
+00a4a6c2 0f57c0         xorps   xmm0, xmm0                  
+00a4a6c5 0f2f8054010000 comiss  xmm0, dword ptr [eax + 0x154]
+00a4a6cc 762a           jbe     0xa4a6f8                    
+00a4a6ce a1080fff00     mov     eax, dword ptr [0xff0f08]   
+00a4a6d3 890424         mov     dword ptr [esp], eax        
+00a4a6d6 e8c567e1ff     call    0x860ea0                      ; _ZNK9CDirector8IsFinaleEv
+00a4a6db 84c0           test    al, al                      
+00a4a6dd 7519           jne     0xa4a6f8                    
+00a4a6df c70424809bd100 mov     dword ptr [esp], 0xd19b80   
+00a4a6e6 c705e480010100000000 mov     dword ptr [0x10180e4], 0    
+00a4a6f0 e8fcffffff     call    0xa4a6f1                      ; ?
+00a4a6f5 8d7600         lea     esi, [esi]                  
+00a4a6f8 bf01000000     mov     edi, 1                      
+00a4a6fd eb4b           jmp     0xa4a74a                    
+00a4a6ff 90             nop                                 
+00a4a700 8b4510         mov     eax, dword ptr [ebp + 0x10] 
+00a4a703 8b802c010000   mov     eax, dword ptr [eax + 0x12c]
+00a4a709 f6c408         test    ah, 8                       
+00a4a70c 898510ffffff   mov     dword ptr [ebp - 0xf0], eax 
+00a4a712 741c           je      0xa4a730                    
+00a4a714 a1080fff00     mov     eax, dword ptr [0xff0f08]   
+00a4a719 890424         mov     dword ptr [esp], eax        
+00a4a71c e87f68e1ff     call    0x860fa0                      ; _ZN9CDirector26HasAnySurvivorLeftSafeAreaEv
+00a4a721 84c0           test    al, al                      
+00a4a723 7423           je      0xa4a748                    
+00a4a725 8b4510         mov     eax, dword ptr [ebp + 0x10] 
+00a4a728 8b802c010000   mov     eax, dword ptr [eax + 0x12c]
+00a4a72e 6690           nop                                 
+00a4a730 a880           test    al, 0x80                    
+00a4a732 0f84f8000000   je      0xa4a830                    
+00a4a738 89f0           mov     eax, esi                    
+00a4a73a 84c0           test    al, al                      
+00a4a73c 0f85ee000000   jne     0xa4a830                    
+00a4a742 8db600000000   lea     esi, [esi]                  
+00a4a748 31ff           xor     edi, edi                    
+00a4a74a 81c40c010000   add     esp, 0x10c                  
+00a4a750 89f8           mov     eax, edi                    
+00a4a752 5b             pop     ebx                         
+00a4a753 5e             pop     esi                         
+00a4a754 5f             pop     edi                         
+00a4a755 5d             pop     ebp                         
+00a4a756 c3             ret                                 
+00a4a757 89f6           mov     esi, esi                    
+00a4a759 8dbc2700000000 lea     edi, [edi]                  
+00a4a760 8b4510         mov     eax, dword ptr [ebp + 0x10] 
+00a4a763 f6405401       test    byte ptr [eax + 0x54], 1    
+00a4a767 0f84adfcffff   je      0xa4a41a                    
+00a4a76d ebd9           jmp     0xa4a748                    
+00a4a76f 90             nop                                 
+00a4a770 a1dc940101     mov     eax, dword ptr [0x10194dc]  
+00a4a775 8b4830         mov     ecx, dword ptr [eax + 0x30] 
+00a4a778 85c9           test    ecx, ecx                    
+00a4a77a 74ce           je      0xa4a74a                    
+00a4a77c a1080fff00     mov     eax, dword ptr [0xff0f08]   
+00a4a781 890424         mov     dword ptr [esp], eax        
+00a4a784 e8470ae2ff     call    0x86b1d0                      ; _ZN9CDirector22GetCommonInfectedLimitEv
+00a4a789 85c0           test    eax, eax                    
+00a4a78b 7ebd           jle     0xa4a74a                    
+00a4a78d 8b4514         mov     eax, dword ptr [ebp + 0x14] 
+00a4a790 bbe23fd400     mov     ebx, 0xd43fe2               
+00a4a795 890424         mov     dword ptr [esp], eax        
+00a4a798 e8334bacff     call    0x50f2d0                      ; _Z15ZombieClassName15ZombieClassType
+00a4a79d 80bd14ffffff00 cmp     byte ptr [ebp - 0xec], 0    
+00a4a7a4 b9c694d100     mov     ecx, 0xd194c6               
+00a4a7a9 89442420       mov     dword ptr [esp + 0x20], eax 
+00a4a7ad 8b450c         mov     eax, dword ptr [ebp + 0xc]  
+00a4a7b0 0f44cb         cmove   ecx, ebx                    
+00a4a7b3 894c241c       mov     dword ptr [esp + 0x1c], ecx 
+00a4a7b7 f30f107808     movss   xmm7, dword ptr [eax + 8]   
+00a4a7bc 0f5aff         cvtps2pd xmm7, xmm7                  
+00a4a7bf f20f117c2414   movsd   qword ptr [esp + 0x14], xmm7
+00a4a7c5 f30f107804     movss   xmm7, dword ptr [eax + 4]   
+00a4a7ca 0f5aff         cvtps2pd xmm7, xmm7                  
+00a4a7cd f20f117c240c   movsd   qword ptr [esp + 0xc], xmm7 
+00a4a7d3 f30f1038       movss   xmm7, dword ptr [eax]       
+00a4a7d7 c70424409bd100 mov     dword ptr [esp], 0xd19b40   
+00a4a7de 0f5aff         cvtps2pd xmm7, xmm7                  
+00a4a7e1 f20f117c2404   movsd   qword ptr [esp + 4], xmm7   
+00a4a7e7 e8fcffffff     call    0xa4a7e8                      ; ?
+00a4a7ec e959ffffff     jmp     0xa4a74a                    
+00a4a7f1 8db42600000000 lea     esi, [esi]                  
+00a4a7f8 8b03           mov     eax, dword ptr [ebx]        
+00a4a7fa 891c24         mov     dword ptr [esp], ebx        
+00a4a7fd ff906c010000   call    dword ptr [eax + 0x16c]     
+00a4a803 ba0b420202     mov     edx, 0x202420b              
+00a4a808 84c0           test    al, al                      
+00a4a80a 0f8426fcffff   je      0xa4a436                    
+00a4a810 8b03           mov     eax, dword ptr [ebx]        
+00a4a812 c744240400000000 mov     dword ptr [esp + 4], 0      
+00a4a81a 891c24         mov     dword ptr [esp], ebx        
+00a4a81d ff90a0070000   call    dword ptr [eax + 0x7a0]     
+00a4a823 89c2           mov     edx, eax                    
+00a4a825 e90cfcffff     jmp     0xa4a436                    
+00a4a82a 8db600000000   lea     esi, [esi]                  
+00a4a830 8b4510         mov     eax, dword ptr [ebp + 0x10] 
+00a4a833 c744240800000000 mov     dword ptr [esp + 8], 0      
+00a4a83b c744240403000000 mov     dword ptr [esp + 4], 3      
+00a4a843 890424         mov     dword ptr [esp], eax        
+00a4a846 e8557acaff     call    0x6f22a0                      ; _ZNK8CNavArea9IsBlockedEib
+00a4a84b 84c0           test    al, al                      
+00a4a84d 0f85f5feffff   jne     0xa4a748                    
+00a4a853 8b4510         mov     eax, dword ptr [ebp + 0x10] 
+00a4a856 83c02c         add     eax, 0x2c                   
+00a4a859 890424         mov     dword ptr [esp], eax        
+00a4a85c e88fdccbff     call    0x7084f0                      ; _ZN13CZombieBorder20IsBehindZombieBorderERK6Vector
+00a4a861 84c0           test    al, al                      
+00a4a863 89c7           mov     edi, eax                    
+00a4a865 0f85ddfeffff   jne     0xa4a748                    
+00a4a86b 8b4510         mov     eax, dword ptr [ebp + 0x10] 
+00a4a86e f6802d01000010 test    byte ptr [eax + 0x12d], 0x10
+00a4a875 0f848d000000   je      0xa4a908                    
+00a4a87b 8d8538ffffff   lea     eax, [ebp - 0xc8]           
+00a4a881 c744240402000000 mov     dword ptr [esp + 4], 2      
+00a4a889 89442408       mov     dword ptr [esp + 8], eax    
+00a4a88d 8b450c         mov     eax, dword ptr [ebp + 0xc]  
+00a4a890 890424         mov     dword ptr [esp], eax        
+00a4a893 e8f8379dff     call    0x41e090                      ; _Z21UTIL_GetClosestPlayerRK6VectoriPf
+00a4a898 85c0           test    eax, eax                    
+00a4a89a 0f84dffdffff   je      0xa4a67f                    
+00a4a8a0 a11c4a0001     mov     eax, dword ptr [0x1004a1c]  
+00a4a8a5 f30f10402c     movss   xmm0, dword ptr [eax + 0x2c]
+00a4a8aa 0f2f8538ffffff comiss  xmm0, dword ptr [ebp - 0xc8]
+00a4a8b1 0f8793feffff   ja      0xa4a74a                    
+00a4a8b7 e9c3fdffff     jmp     0xa4a67f                    
+00a4a8bc 8b450c         mov     eax, dword ptr [ebp + 0xc]  
+00a4a8bf c74424080000f042 mov     dword ptr [esp + 8], 0x42f00000
+00a4a8c7 89442404       mov     dword ptr [esp + 4], eax    
+00a4a8cb a18883fd00     mov     eax, dword ptr [0xfd8388]   
+00a4a8d0 890424         mov     dword ptr [esp], eax        
+00a4a8d3 e8a813ceff     call    0x72bc80                      ; _ZNK8CNavMesh10GetNavAreaERK6Vectorf
+00a4a8d8 894510         mov     dword ptr [ebp + 0x10], eax 
+00a4a8db a1080fff00     mov     eax, dword ptr [0xff0f08]   
+00a4a8e0 8b8048060000   mov     eax, dword ptr [eax + 0x648]
+00a4a8e6 890424         mov     dword ptr [esp], eax        
+00a4a8e9 e862fee3ff     call    0x88a750                      ; _ZNK22CDirectorChallengeMode7TankRunEv
+00a4a8ee 803d5196010100 cmp     byte ptr [0x1019651], 0     
+00a4a8f5 89c6           mov     esi, eax                    
+00a4a8f7 0f8582fdffff   jne     0xa4a67f                    
+00a4a8fd 8b4510         mov     eax, dword ptr [ebp + 0x10] 
+00a4a900 85c0           test    eax, eax                    
+00a4a902 0f85f8fdffff   jne     0xa4a700                    
+00a4a908 89f0           mov     eax, esi                    
+00a4a90a 84c0           test    al, al                      
+00a4a90c 0f856dfdffff   jne     0xa4a67f                    
+00a4a912 a1080fff00     mov     eax, dword ptr [0xff0f08]   
+00a4a917 8bb828060000   mov     edi, dword ptr [eax + 0x628]
+00a4a91d 8b450c         mov     eax, dword ptr [ebp + 0xc]  
+00a4a920 f30f1000       movss   xmm0, dword ptr [eax]       
+00a4a924 f30f11851cffffff movss   dword ptr [ebp - 0xe4], xmm0
+00a4a92c f30f104004     movss   xmm0, dword ptr [eax + 4]   
+00a4a931 f30f118520ffffff movss   dword ptr [ebp - 0xe0], xmm0
+00a4a939 f30f10055823d000 movss   xmm0, dword ptr [0xd02358]  
+00a4a941 f30f584008     addss   xmm0, dword ptr [eax + 8]   
+00a4a946 c744241800000000 mov     dword ptr [esp + 0x18], 0   
+00a4a94e 8b4510         mov     eax, dword ptr [ebp + 0x10] 
+00a4a951 c744241000000000 mov     dword ptr [esp + 0x10], 0   
+00a4a959 c744240c03000000 mov     dword ptr [esp + 0xc], 3    
+00a4a961 c744240802000000 mov     dword ptr [esp + 8], 2      
+00a4a969 893c24         mov     dword ptr [esp], edi        
+00a4a96c 89442414       mov     dword ptr [esp + 0x14], eax 
+00a4a970 8d851cffffff   lea     eax, [ebp - 0xe4]           
+00a4a976 89442404       mov     dword ptr [esp + 4], eax    
+00a4a97a f30f118524ffffff movss   dword ptr [ebp - 0xdc], xmm0
+00a4a982 e80970e6ff     call    0x8b1990                      ; _ZNK25CDirectorTacticalServices15IsVisibleToTeamERK6VectoriifP13TerrorNavAreaPK11CBaseEntity
+00a4a987 84c0           test    al, al                      
+00a4a989 0f84c9010000   je      0xa4ab58                    
+00a4a98f 8b450c         mov     eax, dword ptr [ebp + 0xc]  
+00a4a992 89442404       mov     dword ptr [esp + 4], eax    
+00a4a996 a1080fff00     mov     eax, dword ptr [0xff0f08]   
+00a4a99b 890424         mov     dword ptr [esp], eax        
+00a4a99e e8ad03e2ff     call    0x86ad50                      ; _ZNK9CDirector27IsLocationFoggedToSurvivorsERK6Vector
+00a4a9a3 84c0           test    al, al                      
+00a4a9a5 89c7           mov     edi, eax                    
+00a4a9a7 0f85d2fcffff   jne     0xa4a67f                    
+00a4a9ad 837d1000       cmp     dword ptr [ebp + 0x10], 0   
+00a4a9b1 0f8491fdffff   je      0xa4a748                    
+00a4a9b7 8b4510         mov     eax, dword ptr [ebp + 0x10] 
+00a4a9ba c744240400000000 mov     dword ptr [esp + 4], 0      
+00a4a9c2 890424         mov     dword ptr [esp], eax        
+00a4a9c5 e8b6e6f1ff     call    0x969080                      ; _ZN13TerrorNavArea15MarkAreaClearedEP13CTerrorPlayer
+00a4a9ca e97bfdffff     jmp     0xa4a74a                    
+00a4a9cf 90             nop                                 
+00a4a9d0 a15c8d0101     mov     eax, dword ptr [0x1018d5c]  
+00a4a9d5 f30f10782c     movss   xmm7, dword ptr [eax + 0x2c]
+00a4a9da c68548ffffff01 mov     byte ptr [ebp - 0xb8], 1    
+00a4a9e1 c78544ffffff02000000 mov     dword ptr [ebp - 0xbc], 2   
+00a4a9eb 8b450c         mov     eax, dword ptr [ebp + 0xc]  
+00a4a9ee f30f11bd14ffffff movss   dword ptr [ebp - 0xec], xmm7
+00a4a9f6 c7854cffffff00000000 mov     dword ptr [ebp - 0xb4], 0   
+00a4aa00 c78550ffffff286b6e4e mov     dword ptr [ebp - 0xb0], 0x4e6e6b28
+00a4aa0a c78554ffffff00000000 mov     dword ptr [ebp - 0xac], 0   
+00a4aa14 f30f1000       movss   xmm0, dword ptr [eax]       
+00a4aa18 f30f118538ffffff movss   dword ptr [ebp - 0xc8], xmm0
+00a4aa20 f30f104004     movss   xmm0, dword ptr [eax + 4]   
+00a4aa25 f30f11853cffffff movss   dword ptr [ebp - 0xc4], xmm0
+00a4aa2d f30f104008     movss   xmm0, dword ptr [eax + 8]   
+00a4aa32 8d8538ffffff   lea     eax, [ebp - 0xc8]           
+00a4aa38 890424         mov     dword ptr [esp], eax        
+00a4aa3b f30f118540ffffff movss   dword ptr [ebp - 0xc0], xmm0
+00a4aa43 e838e7f8ff     call    0x9d9180                      ; _Z13ForEachPlayerI17ClosestPlayerScanEbRT_
+00a4aa48 8b9d4cffffff   mov     ebx, dword ptr [ebp - 0xb4] 
+00a4aa4e 85db           test    ebx, ebx                    
+00a4aa50 0f84f2fcffff   je      0xa4a748                    
+00a4aa56 f6834d01000008 test    byte ptr [ebx + 0x14d], 8   
+00a4aa5d 757f           jne     0xa4aade                    
+00a4aa5f 8b450c         mov     eax, dword ptr [ebp + 0xc]  
+00a4aa62 f30f109d14ffffff movss   xmm3, dword ptr [ebp - 0xec]
+00a4aa6a f30f1005609fbf00 movss   xmm0, dword ptr [0xbf9f60]  
+00a4aa72 f30f1093e8020000 movss   xmm2, dword ptr [ebx + 0x2e8]
+00a4aa7a 0f5adb         cvtps2pd xmm3, xmm3                  
+00a4aa7d f30f5c5008     subss   xmm2, dword ptr [eax + 8]   
+00a4aa82 0f54c2         andps   xmm0, xmm2                  
+00a4aa85 0f14c0         unpcklps xmm0, xmm0                  
+00a4aa88 0f5ac0         cvtps2pd xmm0, xmm0                  
+00a4aa8b f20f5cd8       subsd   xmm3, xmm0                  
+00a4aa8f 660f14db       unpcklpd xmm3, xmm3                  
+00a4aa93 660f5adb       cvtpd2ps xmm3, xmm3                  
+00a4aa97 8b450c         mov     eax, dword ptr [ebp + 0xc]  
+00a4aa9a f30f59d2       mulss   xmm2, xmm2                  
+00a4aa9e f30f108be0020000 movss   xmm1, dword ptr [ebx + 0x2e0]
+00a4aaa6 f30f59db       mulss   xmm3, xmm3                  
+00a4aaaa f30f1083e4020000 movss   xmm0, dword ptr [ebx + 0x2e4]
+00a4aab2 f30f5c08       subss   xmm1, dword ptr [eax]       
+00a4aab6 f30f5c4004     subss   xmm0, dword ptr [eax + 4]   
+00a4aabb f30f59c9       mulss   xmm1, xmm1                  
+00a4aabf f30f59c0       mulss   xmm0, xmm0                  
+00a4aac3 f30f58c1       addss   xmm0, xmm1                  
+00a4aac7 f30f58c2       addss   xmm0, xmm2                  
+00a4aacb 0f2fd8         comiss  xmm3, xmm0                  
+00a4aace 0f8774fcffff   ja      0xa4a748                    
+00a4aad4 a1e4800101     mov     eax, dword ptr [0x10180e4]  
+00a4aad9 e9d3fbffff     jmp     0xa4a6b1                    
+00a4aade 891c24         mov     dword ptr [esp], ebx        
+00a4aae1 e86af2baff     call    0x5f9d50                      ; _ZN11CBaseEntity20CalcAbsolutePositionEv
+00a4aae6 8b450c         mov     eax, dword ptr [ebp + 0xc]  
+00a4aae9 f30f109d14ffffff movss   xmm3, dword ptr [ebp - 0xec]
+00a4aaf1 f30f1093e8020000 movss   xmm2, dword ptr [ebx + 0x2e8]
+00a4aaf9 f30f1005609fbf00 movss   xmm0, dword ptr [0xbf9f60]  
+00a4ab01 0f5adb         cvtps2pd xmm3, xmm3                  
+00a4ab04 f6834d01000008 test    byte ptr [ebx + 0x14d], 8   
+00a4ab0b f30f5c5008     subss   xmm2, dword ptr [eax + 8]   
+00a4ab10 0f54c2         andps   xmm0, xmm2                  
+00a4ab13 0f14c0         unpcklps xmm0, xmm0                  
+00a4ab16 0f5ac0         cvtps2pd xmm0, xmm0                  
+00a4ab19 f20f5cd8       subsd   xmm3, xmm0                  
+00a4ab1d 660f14db       unpcklpd xmm3, xmm3                  
+00a4ab21 660f5adb       cvtpd2ps xmm3, xmm3                  
+00a4ab25 0f846cffffff   je      0xa4aa97                    
+00a4ab2b 891c24         mov     dword ptr [esp], ebx        
+00a4ab2e f30f119d14ffffff movss   dword ptr [ebp - 0xec], xmm3
+00a4ab36 e815f2baff     call    0x5f9d50                      ; _ZN11CBaseEntity20CalcAbsolutePositionEv
+00a4ab3b 8b450c         mov     eax, dword ptr [ebp + 0xc]  
+00a4ab3e f30f1093e8020000 movss   xmm2, dword ptr [ebx + 0x2e8]
+00a4ab46 f30f109d14ffffff movss   xmm3, dword ptr [ebp - 0xec]
+00a4ab4e f30f5c5008     subss   xmm2, dword ptr [eax + 8]   
+00a4ab53 e93fffffff     jmp     0xa4aa97                    
+00a4ab58 8b450c         mov     eax, dword ptr [ebp + 0xc]  
+00a4ab5b f30f1000       movss   xmm0, dword ptr [eax]       
+00a4ab5f f30f118528ffffff movss   dword ptr [ebp - 0xd8], xmm0
+00a4ab67 f30f104004     movss   xmm0, dword ptr [eax + 4]   
+00a4ab6c f30f11852cffffff movss   dword ptr [ebp - 0xd4], xmm0
+00a4ab74 f30f1005f021c900 movss   xmm0, dword ptr [0xc921f0]  
+00a4ab7c f30f584008     addss   xmm0, dword ptr [eax + 8]   
+00a4ab81 c744241800000000 mov     dword ptr [esp + 0x18], 0   
+00a4ab89 8b4510         mov     eax, dword ptr [ebp + 0x10] 
+00a4ab8c c744241000000000 mov     dword ptr [esp + 0x10], 0   
+00a4ab94 c744240c03000000 mov     dword ptr [esp + 0xc], 3    
+00a4ab9c c744240802000000 mov     dword ptr [esp + 8], 2      
+00a4aba4 895c2404       mov     dword ptr [esp + 4], ebx    
+00a4aba8 89442414       mov     dword ptr [esp + 0x14], eax 
+00a4abac 893c24         mov     dword ptr [esp], edi        
+00a4abaf f30f118530ffffff movss   dword ptr [ebp - 0xd0], xmm0
+00a4abb7 e8d46de6ff     call    0x8b1990                      ; _ZNK25CDirectorTacticalServices15IsVisibleToTeamERK6VectoriifP13TerrorNavAreaPK11CBaseEntity
+00a4abbc 84c0           test    al, al                      
+00a4abbe 0f85cbfdffff   jne     0xa4a98f                    
+00a4abc4 8b450c         mov     eax, dword ptr [ebp + 0xc]  
+00a4abc7 f30f1000       movss   xmm0, dword ptr [eax]       
+00a4abcb f30f118538ffffff movss   dword ptr [ebp - 0xc8], xmm0
+00a4abd3 f30f104004     movss   xmm0, dword ptr [eax + 4]   
+00a4abd8 f30f11853cffffff movss   dword ptr [ebp - 0xc4], xmm0
+00a4abe0 f30f1005cca6be00 movss   xmm0, dword ptr [0xbea6cc]  
+00a4abe8 f30f584008     addss   xmm0, dword ptr [eax + 8]   
+00a4abed c744241800000000 mov     dword ptr [esp + 0x18], 0   
+00a4abf5 8b4510         mov     eax, dword ptr [ebp + 0x10] 
+00a4abf8 c744241000000000 mov     dword ptr [esp + 0x10], 0   
+00a4ac00 c744240c03000000 mov     dword ptr [esp + 0xc], 3    
+00a4ac08 c744240802000000 mov     dword ptr [esp + 8], 2      
+00a4ac10 893c24         mov     dword ptr [esp], edi        
+00a4ac13 89442414       mov     dword ptr [esp + 0x14], eax 
+00a4ac17 8d8538ffffff   lea     eax, [ebp - 0xc8]           
+00a4ac1d 89442404       mov     dword ptr [esp + 4], eax    
+00a4ac21 f30f118540ffffff movss   dword ptr [ebp - 0xc0], xmm0
+00a4ac29 e8626de6ff     call    0x8b1990                      ; _ZNK25CDirectorTacticalServices15IsVisibleToTeamERK6VectoriifP13TerrorNavAreaPK11CBaseEntity
+00a4ac2e 84c0           test    al, al                      
+00a4ac30 0f8449faffff   je      0xa4a67f                    
+00a4ac36 e954fdffff     jmp     0xa4a98f                    
+00a4ac3b 890424         mov     dword ptr [esp], eax        
+00a4ac3e 6690           nop                                 
+00a4ac40 e8fbce1900     call    0xbe7b40                      ; _Unwind_Resume
+00a4ac45 ebf4           jmp     0xa4ac3b                    
+00a4ac47 ebf2           jmp     0xa4ac3b                    

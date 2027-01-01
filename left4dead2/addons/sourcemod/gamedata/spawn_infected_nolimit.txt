@@ -1,0 +1,61 @@
+"Games"
+{
+	"left4dead2"
+	{
+		"Signatures"
+		{
+			// 建特感：Linux 走导出符号，z 只用到 Smoker..Charger
+			"NextBotCreatePlayerBot<Smoker>"
+			{
+				"library"	"server"
+				"linux"	"@_Z22NextBotCreatePlayerBotI6SmokerEPT_PKc"
+				"mac"	"@_Z22NextBotCreatePlayerBotI6SmokerEPT_PKc"
+			}
+			"NextBotCreatePlayerBot<Boomer>"
+			{
+				"library"	"server"
+				"linux"	"@_Z22NextBotCreatePlayerBotI6BoomerEPT_PKc"
+				"mac"	"@_Z22NextBotCreatePlayerBotI6BoomerEPT_PKc"
+			}
+			"NextBotCreatePlayerBot<Hunter>"
+			{
+				"library"	"server"
+				"linux"	"@_Z22NextBotCreatePlayerBotI6HunterEPT_PKc"
+				"mac"	"@_Z22NextBotCreatePlayerBotI6HunterEPT_PKc"
+			}
+			"NextBotCreatePlayerBot<Spitter>"
+			{
+				"library"	"server"
+				"linux"	"@_Z22NextBotCreatePlayerBotI7SpitterEPT_PKc"
+				"mac"	"@_Z22NextBotCreatePlayerBotI7SpitterEPT_PKc"
+			}
+			"NextBotCreatePlayerBot<Jockey>"
+			{
+				"library"	"server"
+				"linux"	"@_Z22NextBotCreatePlayerBotI6JockeyEPT_PKc"
+				"mac"	"@_Z22NextBotCreatePlayerBotI6JockeyEPT_PKc"
+			}
+			"NextBotCreatePlayerBot<Charger>"
+			{
+				"library"	"server"
+				"linux"	"@_Z22NextBotCreatePlayerBotI7ChargerEPT_PKc"
+				"mac"	"@_Z22NextBotCreatePlayerBotI7ChargerEPT_PKc"
+			}
+			"Infected::AttackSurvivorTeam"
+			{
+				"library"	"server"
+				"linux"	"@_ZN8Infected18AttackSurvivorTeamEv"
+				"mac"	"@_ZN8Infected18AttackSurvivorTeamEv"
+			}
+
+			// bool CDirectorTacticalServices::IsVisibleToTeam(const Vector&, int team, int flags,
+			//     float maxDist, TerrorNavArea*, const CBaseEntity*) const
+			// 引擎刷点里的“全队可见性”探针；this 从不被读，插件传 0 直接调
+			"CDirectorTacticalServices::IsVisibleToTeam"
+			{
+				"library"	"server"
+				"linux"	"@_ZNK25CDirectorTacticalServices15IsVisibleToTeamERK6VectoriifP13TerrorNavAreaPK11CBaseEntity"
+			}
+		}
+	}
+}

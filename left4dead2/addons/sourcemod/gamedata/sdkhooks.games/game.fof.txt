@@ -1,0 +1,119 @@
+"Games"
+{			
+	"#default"
+	{
+		"Offsets"
+		{
+			"EndTouch"
+			{
+				"linux64"	"104"
+			}
+			"FireBullets"
+			{
+				"linux64"	"116"
+			}
+			"GroundEntChanged"
+			{
+				"linux64"	"184"
+			}
+			"OnTakeDamage"
+			{
+				"linux64"	"65"
+			}
+			"OnTakeDamage_Alive"
+			{
+				"linux64"	"281"
+			}
+			"PreThink"
+			{
+				"linux64"	"341"
+			}
+			"PostThink"
+			{
+				"linux64"	"342"
+			}
+			"Reload"
+			{
+				"linux64"	"277"
+			}
+			"SetTransmit"
+			{
+				"linux64"	"23"
+			}
+			"ShouldCollide"
+			{
+				"linux64"	"18"
+			}
+			"Spawn"
+			{
+				"linux64"	"26"
+			}
+			"StartTouch"
+			{
+				"linux64"	"102"
+			}
+			"Think"
+			{
+				"linux64"	"50"
+			}
+			"Touch"
+			{
+				"linux64"	"103"
+			}
+			"TraceAttack"
+			{
+				"linux64"	"63"
+			}
+			"Use"
+			{
+				"linux64"	"101"
+			}
+			"Weapon_CanSwitchTo"
+			{
+				"linux64"	"275"
+			}
+			"Weapon_CanUse"
+			{
+				"linux64"	"269"
+			}
+			"Weapon_Drop"
+			{
+				"linux64"	"272"
+			}
+			"Weapon_Equip"
+			{
+				"linux64"	"270"
+			}
+			"Weapon_Switch"
+			{
+				"linux64"	"273"
+			}
+			"VPhysicsUpdate"
+			{
+				"linux64"	"163"
+			}
+			"Blocked"
+			{
+				"linux64"	"106"
+			}
+			"CanBeAutobalanced"
+			{
+				"linux64"	"474"
+			}
+			"GetMaxHealth"
+			{
+				"linux64"	"121"
+			}
+		}
+	}
+	"#default"
+	{
+		"Offsets"
+		{
+			"EntityListeners"
+			{
+				"linux64"	"262200"
+			}
+		}
+	}
+}
